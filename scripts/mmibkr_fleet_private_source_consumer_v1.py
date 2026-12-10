@@ -9,6 +9,7 @@ attest that same run/source/archive tuple for later hot-B1 relay.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import tarfile
+import tempfile
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -75,6 +77,17 @@ def _oidc_token() -> str:
     return value
 
 
+def _redacted_http_status(exc):
+    # Provider bodies can contain customer or authentication context. Do not
+    # consume or retain the body just to produce a bounded diagnostic.
+    code = exc.code if exc.code in (401, 403, 404, 409, 429, 500, 502, 503, 504) else 'OTHER'
+    try:
+        exc.close()
+    except (OSError, ValueError):
+        pass
+    return code
+
+
 def _open_archive_stream(
     authority_base: str,
     source_sha: str,
@@ -94,10 +107,9 @@ def _open_archive_stream(
     try:
         return urlopen(req, timeout=60)
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
         raise RuntimeError(
-            f"fleet_private_source_stream_http_{exc.code}:{detail[:300]}"
-        ) from exc
+            f"fleet_private_source_stream_http_{_redacted_http_status(exc)}"
+        ) from None
 
 
 def _post_attestation(
@@ -129,10 +141,9 @@ def _post_attestation(
         with urlopen(req, timeout=90) as response:
             return json.load(response)
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
         raise RuntimeError(
-            f"fleet_private_source_attest_http_{exc.code}:{detail[:300]}"
-        ) from exc
+            f"fleet_private_source_attest_http_{_redacted_http_status(exc)}"
+        ) from None
 
 
 def _header(headers: Mapping[str, Any], name: str) -> str:
@@ -199,6 +210,29 @@ def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
     return target_root
 
 
+@contextmanager
+def _private_output(path: Path):
+    # Restrict the inode before writing any archive/receipt bytes. A bounded
+    # stream failure cannot truncate a previous complete file at this path.
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w+b", dir=path.parent,
+                                         prefix=".fleet-private-", delete=False) as out:
+            name = out.name
+            os.fchmod(out.fileno(), 0o600)
+            yield out
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+        name = None
+    finally:
+        if name is not None:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+
 def materialize(
     *,
     source_sha: str,
@@ -248,7 +282,7 @@ def materialize(
             if expected_bytes <= 0 or expected_bytes > MAX_ARCHIVE_BYTES:
                 raise RuntimeError("fleet_private_source_expected_size_rejected")
 
-        with archive_output.open("wb") as out:
+        with _private_output(archive_output) as out:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -258,16 +292,15 @@ def materialize(
                     raise RuntimeError("fleet_private_source_archive_size_rejected")
                 digest.update(chunk)
                 out.write(chunk)
+            if archive_bytes <= 0:
+                raise RuntimeError("fleet_private_source_archive_empty")
+            if expected_bytes and archive_bytes != expected_bytes:
+                raise RuntimeError("fleet_private_source_archive_size_mismatch")
     finally:
         try:
             response.close()
         except Exception:
             pass
-
-    if archive_bytes <= 0:
-        raise RuntimeError("fleet_private_source_archive_empty")
-    if expected_bytes and archive_bytes != expected_bytes:
-        raise RuntimeError("fleet_private_source_archive_size_mismatch")
 
     archive_sha = digest.hexdigest()
 
@@ -294,11 +327,6 @@ def materialize(
         raise RuntimeError("fleet_private_source_attestation_rejected")
 
     source_root = _safe_extract_github_tar(archive_output, destination)
-    try:
-        os.chmod(archive_output, 0o600)
-    except OSError:
-        pass
-
     result = {
         "schema": "mmibkr.attested_source_materialization.v3",
         "ok": True,
@@ -321,11 +349,8 @@ def materialize(
         "live_execution_allowed": False,
     }
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, sort_keys=True) + "\n", encoding="utf-8")
-    try:
-        os.chmod(output, 0o600)
-    except OSError:
-        pass
+    with _private_output(output) as out:
+        out.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))
     return result
 
 
@@ -339,31 +364,38 @@ def main() -> int:
     parser.add_argument("--authority-base", default=DEFAULT_AUTHORITY_BASE)
     args = parser.parse_args()
 
-    result = materialize(
-        source_sha=args.source_sha,
-        run_id=str(args.run_id),
-        destination=args.destination,
-        archive_output=args.archive_output,
-        output=args.output,
-        authority_base=args.authority_base,
-    )
-    print(
-        "MMIBKR_FLEET_PRIVATE_SOURCE_MATERIALIZED="
-        + json.dumps(
-            {
-                "ok": True,
-                "source_sha": result["source_sha"],
-                "source_archive_sha256": result["source_archive_sha256"],
-                "source_archive_bytes": result["source_archive_bytes"],
-                "source_transport": result["source_transport"],
-                "private_source_attestation_verified": True,
-                "runtime_private_repository_token_used": False,
-                "fleet_private_source_credential_exposed": False,
-                "live_execution_allowed": False,
-            },
-            sort_keys=True,
+    try:
+        result = materialize(
+            source_sha=args.source_sha,
+            run_id=str(args.run_id),
+            destination=args.destination,
+            archive_output=args.archive_output,
+            output=args.output,
+            authority_base=args.authority_base,
         )
-    )
+    except Exception as exc:
+        # Standalone workflow callers may not wrap stdout/stderr. Restrict
+        # this terminal to typed phase/status, never an exception or URL.
+        marker = re.fullmatch(
+            r"fleet_private_source_(stream|attest)_http_(401|403|404|409|429|500|502|503|504|OTHER)",
+            str(exc) if type(exc) is RuntimeError else "",
+        )
+        receipt = {"ok": False, "phase": "MATERIALIZATION_HELD"}
+        if marker is not None:
+            receipt["phase"] = {"stream":"ARCHIVE_READ", "attest":"ARCHIVE_ATTESTATION"}[marker[1]]
+            receipt["http_status"] = marker[2]
+        print("MMIBKR_FLEET_PRIVATE_SOURCE_MATERIALIZED=" + json.dumps(receipt, sort_keys=True))
+        return 1
+    # Exact refs, digest, paths, stream identity and archive size stay in the
+    # existing restricted output file / in-process return, not the CLI log.
+    print("MMIBKR_FLEET_PRIVATE_SOURCE_MATERIALIZED=" + json.dumps({
+        "ok": True,
+        "source_transport": TRANSPORT,
+        "private_source_attestation_verified": result["private_source_attestation_verified"] is True,
+        "runtime_private_repository_token_used": result["runtime_private_repository_token_used"] is True,
+        "fleet_private_source_credential_exposed": result["fleet_private_source_credential_exposed"] is True,
+        "live_execution_allowed": result["live_execution_allowed"] is True,
+    }, sort_keys=True))
     return 0
 
 

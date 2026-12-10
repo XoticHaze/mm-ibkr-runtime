@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import io
 import json
+import os
+import stat
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from scripts import mmibkr_fleet_private_source_consumer_v1 as mod
 
@@ -153,6 +158,94 @@ class FleetPrivateSourceConsumerTests(unittest.TestCase):
             archive.write_bytes(raw)
             with self.assertRaisesRegex(RuntimeError, "path_rejected"):
                 mod._safe_extract_github_tar(archive, root / "extract")
+
+
+class StandalonePrivateSourceTerminalTests(unittest.TestCase):
+    def entry(self, fixture, *, raises=None):
+        argv = ["consumer", "--source-sha", "a"*40, "--run-id", "1234567890",
+                "--destination", "unused", "--archive-output", "unused-archive",
+                "--output", "unused-result"]
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.argv", argv), patch.object(mod, "materialize", return_value=fixture,
+                side_effect=raises), redirect_stdout(out), redirect_stderr(err):
+            rc = mod.main()
+        self.assertEqual(err.getvalue(), "")
+        return rc, json.loads(out.getvalue().split("=", 1)[1]), out.getvalue()
+
+    def test_success_cli_excludes_private_identity_bytes_and_files_from_stdout(self):
+        fixture = {
+            "source_sha":"a"*40, "source_archive_sha256":"b"*64,
+            "source_archive_bytes":1234567, "source_archive_path":"SYNTHETIC_RESTRICTED_FILE",
+            "source_root":"SYNTHETIC_RESTRICTED_TREE", "source_transport":mod.TRANSPORT,
+            "private_source_attestation_verified":True,
+            "runtime_private_repository_token_used":False,
+            "fleet_private_source_credential_exposed":False,
+            "live_execution_allowed":False,
+        }
+        rc, terminal, text = self.entry(fixture)
+        self.assertEqual(rc, 0)
+        self.assertTrue(terminal["private_source_attestation_verified"])
+        for key in ("source_sha","source_archive_sha256","source_archive_bytes","source_archive_path","source_root"):
+            self.assertNotIn(key, terminal)
+            self.assertNotIn(str(fixture[key]),text)
+
+    def test_failure_stdout_uses_only_fixed_phase_and_status(self):
+        for exc, expected in (
+            (RuntimeError("fleet_private_source_stream_http_403"),
+             {"ok":False,"phase":"ARCHIVE_READ","http_status":"403"}),
+            (RuntimeError("fleet_private_source_attest_http_503"),
+             {"ok":False,"phase":"ARCHIVE_ATTESTATION","http_status":"503"}),
+            (RuntimeError("SYNTHETIC_RESTRICTED_URL"),
+             {"ok":False,"phase":"MATERIALIZATION_HELD"}),
+            (ValueError("SYNTHETIC_RESTRICTED_MESSAGE"),
+             {"ok":False,"phase":"MATERIALIZATION_HELD"}),
+        ):
+            with self.subTest(kind=type(exc)):
+                rc, terminal, text = self.entry({}, raises=exc)
+                self.assertEqual((rc,terminal),(1,expected))
+                self.assertNotIn("SYNTHETIC_RESTRICTED",text)
+
+    def test_private_output_has_restrictive_inode_before_first_byte(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td)
+            output = parent / "receipt.json"
+            output.write_bytes(b"prior receipt")
+            with mod._private_output(output) as staged:
+                self.assertEqual(stat.S_IMODE(os.fstat(staged.fileno()).st_mode), 0o600)
+                self.assertEqual(output.read_bytes(), b"prior receipt")
+                staged.write(b"new receipt")
+            self.assertEqual(output.read_bytes(), b"new receipt")
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode),0o600)
+            self.assertEqual([x.name for x in parent.iterdir()],["receipt.json"])
+
+    def test_local_write_failure_does_not_replace_complete_private_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent=Path(td)
+            output=parent/"source.tar.gz"
+            output.write_bytes(b"prior bytes")
+            with self.assertRaisesRegex(OSError,"fixture stream disconnected"):
+                with mod._private_output(output) as staged:
+                    staged.write(b"partial")
+                    raise OSError("fixture stream disconnected")
+            self.assertEqual(output.read_bytes(),b"prior bytes")
+            self.assertEqual([x.name for x in parent.iterdir()],["source.tar.gz"])
+
+    def test_provider_failure_does_not_read_or_echo_the_response_body(self):
+        for call, expected in (
+            (lambda: mod._open_archive_stream("https://example.invalid", "a"*40, "1234567890", "fake"),
+             "fleet_private_source_stream_http_403"),
+            (lambda: mod._post_attestation("https://example.invalid", "1234567890", "fake", {}),
+             "fleet_private_source_attest_http_403"),
+        ):
+            stream = io.BytesIO(b"SYNTHETIC_RESTRICTED_BODY")
+            exc = HTTPError("https://example.invalid", 403, "fixture", {}, stream)
+            with patch.object(mod, "urlopen", side_effect=exc), patch.object(
+                    stream, "read", wraps=stream.read) as pub:
+                with self.assertRaisesRegex(RuntimeError, expected) as stopped:
+                    call()
+                pub.assert_not_called()
+                self.assertEqual(str(stopped.exception),expected)
+                self.assertTrue(stream.closed)
 
 
 if __name__ == "__main__":
