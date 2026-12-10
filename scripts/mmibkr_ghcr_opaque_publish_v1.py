@@ -134,6 +134,12 @@ def private_candidate(run_id: str):
 def publish() -> int:
     if os.environ.get("GITHUB_EVENT_NAME") != "push":
         raise Held("TRIGGER_NOT_PUSH")
+    # Reruns retain GITHUB_RUN_ID but increment GITHUB_RUN_ATTEMPT.
+    # The existing immutable private issuance is one attempt, not an
+    # idempotency grant. A retry must use a separately admitted fresh run
+    # after read-only reconciliation, never this original workflow run.
+    if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+        raise Held("RUN_ATTEMPT_REQUIRES_NEW_ISSUANCE")
     run_id = str(os.environ.get("GITHUB_RUN_ID") or "")
     if not run_id.isdecimal() or not 8 <= len(run_id) <= 20:
         raise Held("RUN_ID")

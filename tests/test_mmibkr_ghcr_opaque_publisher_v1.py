@@ -56,6 +56,33 @@ class OpaquePublisherSourceTests(unittest.TestCase):
                 app.publish()
         self.assertEqual(cm.exception.stage, "TRIGGER_NOT_PUSH")
 
+    def test_nonfirst_attempt_cannot_reach_source_or_registry(self):
+        for attempt in (None, "", "0", "2", "01", " 1"):
+            with self.subTest(attempt=attempt):
+                env = {"GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ID": "1234567890",
+                       "RUNNER_ARCH":"ARM64", "MMIBKR_GHCR_PRIVATE_PUSH_PAT":"synthetic-only"}
+                if attempt is not None:
+                    env["GITHUB_RUN_ATTEMPT"] = attempt
+                with patch.dict(os.environ, env, clear=True), patch.object(app, "private_candidate") as source, \
+                     patch.object(app, "fixed_run") as engine, patch.object(app, "existing_private_package") as registry:
+                    with self.assertRaises(app.Held) as cm:
+                        app.publish()
+                    self.assertEqual(cm.exception.stage, "RUN_ATTEMPT_REQUIRES_NEW_ISSUANCE")
+                    source.assert_not_called()
+                    engine.assert_not_called()
+                    registry.assert_not_called()
+
+    def test_first_attempt_preserves_independent_source_gate(self):
+        env = {"GITHUB_EVENT_NAME":"push", "GITHUB_RUN_ID":"1234567890",
+               "GITHUB_RUN_ATTEMPT":"1", "RUNNER_ARCH":"ARM64",
+               "MMIBKR_GHCR_PRIVATE_PUSH_PAT":"synthetic-only"}
+        with patch.dict(os.environ, env, clear=True), patch.object(app, "private_candidate",
+             side_effect=app.Held("STILL_REQUIRES_INDEPENDENT_SOURCE")) as source:
+            with self.assertRaises(app.Held) as cm:
+                app.publish()
+            self.assertEqual(cm.exception.stage, "STILL_REQUIRES_INDEPENDENT_SOURCE")
+            source.assert_called_once_with("1234567890")
+
     def test_private_candidate_only_via_authenticated_fleet(self):
         synthetic = {
             "schema": "mmibkr.pi_ghcr_opaque_candidate.v1",
