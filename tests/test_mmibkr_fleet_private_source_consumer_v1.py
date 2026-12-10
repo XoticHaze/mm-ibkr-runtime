@@ -337,6 +337,29 @@ class FleetPrivateSourceConsumerTests(unittest.TestCase):
             self.assertEqual(receipt.read_bytes(),b'old receipt')
             self.assertFalse((root/'extract'/'mm-ibkr').exists())
 
+    def test_unusable_local_output_does_not_consume_fleet_oidc_or_attestation(self):
+        for kind in ('archive_directory','receipt_directory','receipt_symlink','receipt_parent_file'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                d=Path(td)
+                ancestor=d/'file-parent'
+                ancestor.write_bytes(b'leave this unrelated content alone')
+                archive=d/'archive.tgz'
+                receipt=d/'receipt.json'
+                if kind=='archive_directory':archive.mkdir()
+                if kind=='receipt_directory':receipt.mkdir()
+                if kind=='receipt_symlink':receipt.symlink_to(ancestor)
+                if kind=='receipt_parent_file':receipt=ancestor/'receipt.json'
+                got=[]
+                with self.assertRaisesRegex(RuntimeError, "local_publication_"):
+                    mod.materialize(source_sha='a'*40,run_id='12345',destination=d/'source',
+                        archive_output=archive,output=receipt,
+                        token_factory=lambda:got.append("token"),
+                        open_stream=lambda *a:got.append("archive"),
+                        attest_api=lambda *a:got.append("attest"))
+                self.assertEqual(got,[])
+                self.assertEqual(ancestor.read_bytes(),b'leave this unrelated content alone')
+                self.assertFalse((d/'source').exists())
+
     def test_existing_materialization_refuses_to_overlay_a_second_source(self):
         raw=make_archive()
         with tempfile.TemporaryDirectory() as temp:

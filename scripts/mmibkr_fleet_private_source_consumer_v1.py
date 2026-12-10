@@ -117,6 +117,7 @@ _ARCHIVE_FIXED_PHASES = {
     "source_archive_expansion_rejected": "ARCHIVE_EXTRACTION",
     "source_root_already_exists": "LOCAL_SOURCE_SLOT",
     "local_publication_paths_overlap": "LOCAL_SOURCE_SLOT",
+    "local_publication_output_path_unverified": "LOCAL_SOURCE_SLOT",
     "local_publication_previous_output_not_regular": "LOCAL_SOURCE_SLOT",
     "local_publication_preimage_changed": "LOCAL_SOURCE_SLOT",
     "local_publication_rollback_unreconciled": "LOCAL_SOURCE_SLOT",
@@ -286,6 +287,16 @@ def _check_distinct_local_outputs(destination: Path, archive_output: Path, outpu
         for other in names[j + 1:]:
             if name == other or name in other.parents or other in name.parents:
                 raise RuntimeError("local_publication_paths_overlap")
+    # Fail before fetching an OIDC token or consuming an independent
+    # attestation on a plainly unusable local file name. Publication still
+    # verifies the exact existing inode in case it changes later.
+    for output_path in (archive_output,output):
+        try:
+            previous = _path_identity(output_path)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("local_publication_output_path_unverified") from exc
+        if previous is not None and previous[2] != stat.S_IFREG:
+            raise RuntimeError("local_publication_previous_output_not_regular")
 
 
 class _LocalSourcePublication:
