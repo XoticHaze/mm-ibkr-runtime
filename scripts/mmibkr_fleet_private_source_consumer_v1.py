@@ -154,7 +154,7 @@ def _header(headers: Mapping[str, Any], name: str) -> str:
     return ""
 
 
-def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
+def _extract_github_tar_in_new_private_directory(archive_path: Path, destination: Path) -> Path:
     destination.mkdir(parents=True, exist_ok=True)
     target_root = (destination / "mm-ibkr").resolve()
     total = 0
@@ -210,6 +210,41 @@ def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
     return target_root
 
 
+def _fresh_runtime_root(destination: Path) -> Path:
+    root = destination / "mm-ibkr"
+    if root.exists() or root.is_symlink():
+        raise RuntimeError("source_root_already_exists")
+    return root
+
+
+def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime = _fresh_runtime_root(destination)
+    # The archive is unpacked away from the published root. Missing or
+    # malformed content must never leave a partial/old mixed checkout.
+    with tempfile.TemporaryDirectory(dir=destination, prefix=".private-tree-") as work:
+        staged = _extract_github_tar_in_new_private_directory(archive_path,Path(work))
+        _fresh_runtime_root(destination)
+        # Same-mount rename. Use an exclusive reservation so a preexisting
+        # empty directory does not get replaced by POSIX rename semantics.
+        try:
+            runtime.mkdir(mode=0o700, exist_ok=False)
+        except FileExistsError as exc:
+            raise RuntimeError("source_root_already_exists") from exc
+        reserved = runtime.stat(follow_symlinks=False)
+        try:
+            staged.rename(runtime)
+        except OSError:
+            try:
+                seen = runtime.stat(follow_symlinks=False)
+                if (seen.st_dev,seen.st_ino)==(reserved.st_dev,reserved.st_ino):
+                    runtime.rmdir()
+            except OSError:
+                pass
+            raise
+    return runtime
+
+
 @contextmanager
 def _private_output(path: Path):
     # Restrict the inode before writing any archive/receipt bytes. A bounded
@@ -250,6 +285,7 @@ def materialize(
     if not run_id.isdigit():
         raise RuntimeError("run_id_rejected")
 
+    _fresh_runtime_root(destination)
     token = token_factory()
     archive_output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -258,31 +294,31 @@ def materialize(
     stream_id = ""
     expected_bytes = 0
 
-    response = open_stream(authority_base, source_sha, run_id, token)
-    try:
-        headers = response.headers
-        observed_sha = _header(headers, "x-mmibkr-source-sha").lower()
-        stream_id = _header(headers, "x-mmibkr-source-stream-id")
-        transport = _header(headers, "x-mmibkr-source-transport")
-        token_exposed = _header(
-            headers, "x-mmibkr-private-source-token-exposed"
-        ).lower()
-        expected_text = _header(headers, "x-mmibkr-source-archive-bytes")
+    with _private_output(archive_output) as out:
+        response = open_stream(authority_base, source_sha, run_id, token)
+        try:
+            headers = response.headers
+            observed_sha = _header(headers, "x-mmibkr-source-sha").lower()
+            stream_id = _header(headers, "x-mmibkr-source-stream-id")
+            transport = _header(headers, "x-mmibkr-source-transport")
+            token_exposed = _header(
+                headers, "x-mmibkr-private-source-token-exposed"
+            ).lower()
+            expected_text = _header(headers, "x-mmibkr-source-archive-bytes")
 
-        if observed_sha != source_sha:
-            raise RuntimeError("fleet_private_source_sha_header_rejected")
-        if not STREAM_ID_RE.fullmatch(stream_id):
-            raise RuntimeError("fleet_private_source_stream_id_rejected")
-        if transport != TRANSPORT:
-            raise RuntimeError("fleet_private_source_transport_rejected")
-        if token_exposed != "false":
-            raise RuntimeError("fleet_private_source_token_boundary_rejected")
-        if expected_text:
-            expected_bytes = int(expected_text)
-            if expected_bytes <= 0 or expected_bytes > MAX_ARCHIVE_BYTES:
-                raise RuntimeError("fleet_private_source_expected_size_rejected")
+            if observed_sha != source_sha:
+                raise RuntimeError("fleet_private_source_sha_header_rejected")
+            if not STREAM_ID_RE.fullmatch(stream_id):
+                raise RuntimeError("fleet_private_source_stream_id_rejected")
+            if transport != TRANSPORT:
+                raise RuntimeError("fleet_private_source_transport_rejected")
+            if token_exposed != "false":
+                raise RuntimeError("fleet_private_source_token_boundary_rejected")
+            if expected_text:
+                expected_bytes = int(expected_text)
+                if expected_bytes <= 0 or expected_bytes > MAX_ARCHIVE_BYTES:
+                    raise RuntimeError("fleet_private_source_expected_size_rejected")
 
-        with _private_output(archive_output) as out:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -296,37 +332,40 @@ def materialize(
                 raise RuntimeError("fleet_private_source_archive_empty")
             if expected_bytes and archive_bytes != expected_bytes:
                 raise RuntimeError("fleet_private_source_archive_size_mismatch")
-    finally:
-        try:
-            response.close()
-        except Exception:
-            pass
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
 
-    archive_sha = digest.hexdigest()
+        archive_sha = digest.hexdigest()
 
-    attest = attest_api(
-        authority_base,
-        run_id,
-        token_factory(),
-        {
-            "schema": ATTEST_SCHEMA,
-            "source_sha": source_sha,
-            "stream_id": stream_id,
-            "archive_sha256": archive_sha,
-            "archive_bytes": archive_bytes,
-        },
-    )
-    if (
-        attest.get("ok") is not True
-        or attest.get("private_attestation_stored") is not True
-        or str(attest.get("source_sha") or "").lower() != source_sha
-        or str(attest.get("archive_sha256") or "").lower() != archive_sha
-        or int(attest.get("archive_bytes") or 0) != archive_bytes
-        or attest.get("source_transport") != TRANSPORT
-    ):
-        raise RuntimeError("fleet_private_source_attestation_rejected")
+        attest = attest_api(
+            authority_base,
+            run_id,
+            token_factory(),
+            {
+                "schema": ATTEST_SCHEMA,
+                "source_sha": source_sha,
+                "stream_id": stream_id,
+                "archive_sha256": archive_sha,
+                "archive_bytes": archive_bytes,
+            },
+        )
+        if (
+            attest.get("ok") is not True
+            or attest.get("private_attestation_stored") is not True
+            or str(attest.get("source_sha") or "").lower() != source_sha
+            or str(attest.get("archive_sha256") or "").lower() != archive_sha
+            or int(attest.get("archive_bytes") or 0) != archive_bytes
+            or attest.get("source_transport") != TRANSPORT
+        ):
+            raise RuntimeError("fleet_private_source_attestation_rejected")
 
-    source_root = _safe_extract_github_tar(archive_output, destination)
+        # Retain the previous complete archive until the same-stream attestation
+        # and the new runtime tree are complete. Receipt still publishes last.
+        out.flush()
+        source_root = _safe_extract_github_tar(Path(out.name), destination)
     result = {
         "schema": "mmibkr.attested_source_materialization.v3",
         "ok": True,

@@ -160,6 +160,71 @@ class FleetPrivateSourceConsumerTests(unittest.TestCase):
                 mod._safe_extract_github_tar(archive, root / "extract")
 
 
+    def supplied(self, root, raw, attest):
+        source='a'*40
+        headers={
+            'x-mmibkr-source-sha': source,
+            'x-mmibkr-source-stream-id': '12345678-1234-1234-1234-123456789abc',
+            'x-mmibkr-source-transport': mod.TRANSPORT,
+            'x-mmibkr-private-source-token-exposed': 'false',
+            'x-mmibkr-source-archive-bytes': str(len(raw)),
+        }
+        return mod.materialize(source_sha=source,run_id='12345',
+             destination=root/'extract',archive_output=root/'source.tar.gz',
+             output=root/'materialization.json', token_factory=lambda:'fixture-oidc',
+             open_stream=lambda *a:FakeResponse(raw,headers),attest_api=attest)
+
+    def attested(self,raw):
+        return {'ok':True,'source_sha':'a'*40,'archive_sha256':hashlib.sha256(raw).hexdigest(),
+                'archive_bytes':len(raw),'private_attestation_stored':True,'source_transport':mod.TRANSPORT}
+
+    def test_attestation_failure_preserves_last_good_archive_and_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            (root/'source.tar.gz').write_bytes(b'prior complete private archive')
+            (root/'materialization.json').write_bytes(b'prior complete private receipt')
+            with self.assertRaisesRegex(RuntimeError,'attestation_rejected'):
+                self.supplied(root,make_archive(),lambda *x:{'ok':False})
+            self.assertEqual((root/'source.tar.gz').read_bytes(),b'prior complete private archive')
+            self.assertEqual((root/'materialization.json').read_bytes(),b'prior complete private receipt')
+            self.assertFalse((root/'extract'/'mm-ibkr').exists())
+            self.assertFalse(any(root.glob('.fleet-private-*')))
+
+    def test_incomplete_but_attested_fixture_leaves_no_visible_runtime_tree(self):
+        buf=io.BytesIO()
+        with tarfile.open(fileobj=buf,mode="w:gz") as tf:
+            t=tarfile.TarInfo("archive-root/ordinary.txt");t.size=3
+            tf.addfile(t,io.BytesIO(b"one"))
+        raw=buf.getvalue()
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            archive=root/'source.tar.gz'
+            archive.write_bytes(b'old exact archive')
+            with self.assertRaisesRegex(RuntimeError,'runtime_root_incomplete'):
+                self.supplied(root,raw,lambda*a:self.attested(raw))
+            self.assertEqual(archive.read_bytes(),b'old exact archive')
+            self.assertFalse((root/'extract'/'mm-ibkr').exists())
+            self.assertFalse((root/'materialization.json').exists())
+
+    def test_existing_materialization_refuses_to_overlay_a_second_source(self):
+        raw=make_archive()
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            final=root/'extract'/'mm-ibkr'
+            final.mkdir(parents=True)
+            (final/'keep-only-from-old.txt').write_text('standalone previous checkout')
+            calls=[]
+            def attest(*a):
+                calls.append(a)
+                return self.attested(raw)
+            with self.assertRaisesRegex(RuntimeError,'source_root_already_exists'):
+                self.supplied(root,raw,attest)
+            self.assertEqual(calls,[])
+            self.assertEqual([x.name for x in final.iterdir()],['keep-only-from-old.txt'])
+            self.assertFalse((root/'source.tar.gz').exists())
+            self.assertFalse((root/'materialization.json').exists())
+
+
 class StandalonePrivateSourceTerminalTests(unittest.TestCase):
     def entry(self, fixture, *, raises=None):
         argv = ["consumer", "--source-sha", "a"*40, "--run-id", "1234567890",
