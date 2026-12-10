@@ -183,6 +183,82 @@ class OpaquePublisherTerminalTests(unittest.TestCase):
                          (1, ["PI_GHCR_PUBLISH_STATUS=HELD",
                               "PI_GHCR_HELD_STAGE=CANDIDATE_POLICY"]))
 
+    def run_real_archive_hold(self, exc):
+        env = {"GITHUB_EVENT_NAME":"push","GITHUB_RUN_ID":"1234567890",
+               "GITHUB_RUN_ATTEMPT":"1","RUNNER_ARCH":"ARM64",
+               "MMIBKR_GHCR_PRIVATE_PUSH_PAT":"opaque-synthetic-token-only"}
+        with patch.dict(os.environ,env,clear=True), \
+             patch.object(app,"private_candidate",return_value="a"*40), \
+             patch.object(app,"materialize",side_effect=exc) as materialize, \
+             patch.object(app,"existing_private_package") as registry, \
+             patch.object(app,"fixed_run") as native:
+            result=self.run_at_process_boundary(app.publish)
+        materialize.assert_called_once()
+        native.assert_not_called()
+        registry.assert_not_called()
+        return result
+
+    def test_actual_inprocess_vault_partial_holds_keep_only_allowed_phase(self):
+        old=["PI_GHCR_PUBLISH_STATUS=HELD","PI_GHCR_HELD_STAGE=SOURCE_VAULT_MATERIALIZATION"]
+        cases=[
+            ("fleet_private_source_stream_http_403","ARCHIVE_READ","403"),
+            ("fleet_private_source_attest_http_503","ARCHIVE_ATTESTATION","503"),
+            ("fleet_private_source_archive_size_mismatch","ARCHIVE_VALIDATION",None),
+            ("source_archive_runtime_root_incomplete","ARCHIVE_EXTRACTION",None),
+            ("github_oidc_environment_missing","OIDC_BOOTSTRAP",None),
+        ]
+        for reason,phase,status in cases:
+            with self.subTest(phase=phase,reason=reason):
+                want=old+["PI_GHCR_SOURCE_VAULT_PHASE="+phase]
+                if status:want.append("PI_GHCR_SOURCE_VAULT_HTTP="+status)
+                self.assertEqual(self.run_real_archive_hold(RuntimeError(reason)),(1,want))
+
+    def test_vault_provider_bodies_and_novel_exceptions_remain_generic(self):
+        old=["PI_GHCR_PUBLISH_STATUS=HELD","PI_GHCR_HELD_STAGE=SOURCE_VAULT_MATERIALIZATION"]
+        words = "arbitrary synthetic private descriptor or URL must never be echoed"
+        cases=[RuntimeError(words), RuntimeError("fleet_private_source_stream_http_403 "+words),
+               RuntimeError("fleet_private_source_attest_http_4012"), ValueError("github_oidc_environment_missing"),
+               RuntimeError({"private":"synthetic-only"})]
+        for err in cases:
+            with self.subTest(kind=type(err).__name__):
+                self.assertEqual(self.run_real_archive_hold(err),(1,old))
+
+    def test_actual_archive_malformed_delivery_reaches_existing_public_boundary_only_as_validation(self):
+        from scripts import mmibkr_fleet_private_source_consumer_v1 as consumer
+
+        class HeaderOnly:
+            headers = {
+                "x-mmibkr-source-sha": "b" * 40,
+                "x-mmibkr-source-stream-id": "12345678-1234-1234-1234-123456789abc",
+                "x-mmibkr-source-transport": consumer.TRANSPORT,
+                "x-mmibkr-private-source-token-exposed": "false",
+            }
+
+            def read(self, _count):
+                raise AssertionError("invalid source header reached the body")
+
+            def close(self):
+                pass
+
+        def actual(**kwargs):
+            return consumer.materialize(**kwargs, token_factory=lambda:"local-fixture",
+                                         open_stream=lambda *a:HeaderOnly(),
+                                         attest_api=lambda *a: self.fail("wrong header reached attestation"))
+
+        env = {"GITHUB_EVENT_NAME":"push","GITHUB_RUN_ID":"1234567890",
+               "GITHUB_RUN_ATTEMPT":"1","RUNNER_ARCH":"ARM64",
+               "MMIBKR_GHCR_PRIVATE_PUSH_PAT":"opaque-synthetic-token-only"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(app,"private_candidate",return_value="a"*40), \
+             patch.object(app,"materialize",side_effect=actual), \
+             patch.object(app,"fixed_run") as native:
+            result=self.run_at_process_boundary(app.publish)
+        native.assert_not_called()
+        self.assertEqual(result,(1,["PI_GHCR_PUBLISH_STATUS=HELD",
+                                   "PI_GHCR_HELD_STAGE=SOURCE_VAULT_MATERIALIZATION",
+                                   "PI_GHCR_SOURCE_VAULT_PHASE=ARCHIVE_VALIDATION"]))
+        self.assertNotIn("b"*40,repr(result))
+
     def test_unexpected_error_keeps_exception_text_out_of_public_terminal(self):
         def failed():
             raise RuntimeError("synthetic-transport-body-must-not-be-reprinted")

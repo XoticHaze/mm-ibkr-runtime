@@ -24,7 +24,7 @@ from urllib.error import HTTPError
 # Restore the reviewed public runtime package root before importing scripts.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.mmibkr_fleet_private_source_consumer_v1 import (
-    _oidc_token, materialize,
+    _oidc_token, classify_materialization_hold, materialize,
 )
 
 FLEET = "https://fleet-authority.slenderiq.workers.dev"
@@ -65,6 +65,12 @@ class Held(Exception):
     def __init__(self, stage: str):
         self.stage = stage
         super().__init__(stage)
+
+
+class VaultHold(Held):
+    def __init__(self, exception):
+        super().__init__("SOURCE_VAULT_MATERIALIZATION")
+        self.phase, self.http_status = classify_materialization_hold(exception)
 
 
 def fixed_run(argv: list[str], *, stdin: str | None = None, timeout: int = 120):
@@ -163,8 +169,8 @@ def publish() -> int:
                     output=scratch / "source-attestation.json",
                     authority_base=FLEET,
                 )
-        except Exception:
-            raise Held("SOURCE_VAULT_MATERIALIZATION")
+        except Exception as exc:
+            raise VaultHold(exc) from None
         if (attested.get("ok") is not True
                 or attested.get("private_source_attestation_verified") is not True
                 or attested.get("source_sha") != src
@@ -266,6 +272,10 @@ if __name__ == "__main__":
     except Held as exc:
         print("PI_GHCR_PUBLISH_STATUS=HELD")
         print("PI_GHCR_HELD_STAGE=" + exc.stage)
+        if type(exc) is VaultHold and exc.phase is not None:
+            print("PI_GHCR_SOURCE_VAULT_PHASE=" + exc.phase)
+            if exc.http_status is not None:
+                print("PI_GHCR_SOURCE_VAULT_HTTP=" + exc.http_status)
         exit_code = 1
     except BaseException:
         # Do not allow upstream GitHub/Docker traceback paths to disclose source.

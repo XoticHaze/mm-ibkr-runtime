@@ -89,6 +89,44 @@ def _redacted_http_status(exc):
     return code
 
 
+
+# Stable allowlist used at process boundaries. Provider error bodies, paths,
+# raw exception text and exact private artifact identity never cross it.
+_ARCHIVE_HTTP = re.compile(
+    r"fleet_private_source_(stream|attest)_http_(401|403|404|409|429|500|502|503|504|OTHER)"
+)
+_ARCHIVE_FIXED_PHASES = {
+    "github_oidc_environment_missing": "OIDC_BOOTSTRAP",
+    "github_oidc_token_invalid": "OIDC_BOOTSTRAP",
+    "fleet_private_source_stream_id_rejected": "ARCHIVE_VALIDATION",
+    "fleet_private_source_sha_header_rejected": "ARCHIVE_VALIDATION",
+    "fleet_private_source_transport_rejected": "ARCHIVE_VALIDATION",
+    "fleet_private_source_token_boundary_rejected": "ARCHIVE_VALIDATION",
+    "fleet_private_source_expected_size_rejected": "ARCHIVE_VALIDATION",
+    "fleet_private_source_archive_size_rejected": "ARCHIVE_VALIDATION",
+    "fleet_private_source_archive_empty": "ARCHIVE_VALIDATION",
+    "fleet_private_source_archive_size_mismatch": "ARCHIVE_VALIDATION",
+    "fleet_private_source_attestation_rejected": "ARCHIVE_ATTESTATION",
+    "source_archive_member_budget_rejected": "ARCHIVE_EXTRACTION",
+    "source_archive_path_rejected": "ARCHIVE_EXTRACTION",
+    "source_archive_single_root_required": "ARCHIVE_EXTRACTION",
+    "source_archive_duplicate_path_rejected": "ARCHIVE_EXTRACTION",
+    "source_archive_runtime_root_incomplete": "ARCHIVE_EXTRACTION",
+    "source_archive_empty": "ARCHIVE_EXTRACTION",
+    "source_archive_expansion_rejected": "ARCHIVE_EXTRACTION",
+    "source_root_already_exists": "LOCAL_SOURCE_SLOT",
+}
+
+
+def classify_materialization_hold(exc):
+    if type(exc) is not RuntimeError or len(exc.args) != 1 or type(exc.args[0]) is not str:
+        return None, None
+    reason = exc.args[0]
+    match = _ARCHIVE_HTTP.fullmatch(reason)
+    if match is not None:
+        return ("ARCHIVE_READ" if match[1] == "stream" else "ARCHIVE_ATTESTATION"), match[2]
+    return _ARCHIVE_FIXED_PHASES.get(reason), None
+
 def _open_archive_stream(
     authority_base: str,
     source_sha: str,
@@ -423,14 +461,11 @@ def main() -> int:
     except Exception as exc:
         # Standalone workflow callers may not wrap stdout/stderr. Restrict
         # this terminal to typed phase/status, never an exception or URL.
-        marker = re.fullmatch(
-            r"fleet_private_source_(stream|attest)_http_(401|403|404|409|429|500|502|503|504|OTHER)",
-            str(exc) if type(exc) is RuntimeError else "",
-        )
+        phase, status = classify_materialization_hold(exc)
         receipt = {"ok": False, "phase": "MATERIALIZATION_HELD"}
-        if marker is not None:
-            receipt["phase"] = {"stream":"ARCHIVE_READ", "attest":"ARCHIVE_ATTESTATION"}[marker[1]]
-            receipt["http_status"] = marker[2]
+        if status is not None:
+            receipt["phase"] = phase
+            receipt["http_status"] = status
         print("MMIBKR_FLEET_PRIVATE_SOURCE_MATERIALIZED=" + json.dumps(receipt, sort_keys=True))
         return 1
     # Exact refs, digest, paths, stream identity and archive size stay in the
