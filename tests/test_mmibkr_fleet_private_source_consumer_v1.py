@@ -234,6 +234,109 @@ class FleetPrivateSourceConsumerTests(unittest.TestCase):
                     mod._safe_extract_github_tar(a,root/'destination')
             self.assertFalse((root/'destination'/'mm-ibkr').exists())
 
+    def test_real_final_commit_failure_preserves_previous_receipt_archive_and_releases_owned_tree(self):
+        from errno import ENOSPC
+        for fail_name in ('source.tar.gz','materialization.json'):
+            with self.subTest(fail_name=fail_name), tempfile.TemporaryDirectory() as td:
+                root=Path(td)
+                archive,receipt=root/'source.tar.gz',root/'materialization.json'
+                archive.write_bytes(b'prior complete archive')
+                receipt.write_bytes(b'prior complete receipt')
+                untouched=root/'unrelated';untouched.write_bytes(b'outside this attempt')
+                raw=make_archive()
+                actual_replace=os.replace
+                requests=[]
+                attempts=0
+
+                def replace(source,destination):
+                    nonlocal attempts
+                    if Path(destination).name==fail_name and attempts==0:
+                        attempts+=1
+                        raise OSError(ENOSPC,'synthetic private staging space pressure')
+                    return actual_replace(source,destination)
+
+                def attestation(*a):
+                    requests.append(a)
+                    return self.attested(raw)
+
+                with patch.object(mod.os,'replace',side_effect=replace):
+                    with self.assertRaises(OSError):
+                        self.supplied(root,raw,attestation)
+                self.assertEqual(len(requests),1)
+                self.assertEqual(attempts,1)
+                self.assertEqual(archive.read_bytes(),b'prior complete archive')
+                self.assertEqual(receipt.read_bytes(),b'prior complete receipt')
+                self.assertFalse((root/'extract'/'mm-ibkr').exists())
+                self.assertEqual(untouched.read_bytes(),b'outside this attempt')
+                self.assertFalse(list(root.rglob('.fleet-private-*')))
+
+    def test_alias_between_archive_and_receipt_holds_before_a_token_or_stream(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            dst=root/'file'
+            tokens=[]
+            raw=make_archive()
+            with self.assertRaisesRegex(RuntimeError,'local_publication_paths_overlap'):
+                mod.materialize(source_sha='a'*40,run_id='12345',destination=root/'dest',
+                    archive_output=dst,output=root/'parent'/'..'/'file',
+                    token_factory=lambda:tokens.append(True))
+            self.assertEqual(tokens,[])
+            self.assertFalse(dst.exists())
+            self.assertFalse((root/'dest').exists())
+
+    def test_recovery_after_local_rename_ack_error_does_not_need_new_filesystem_space(self):
+        from errno import ENOSPC
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            archive,receipt=root/'source.tar.gz',root/'materialization.json'
+            archive.write_bytes(b'old archive')
+            receipt.write_bytes(b'old receipt')
+            raw=make_archive()
+            original_replace,original_mkdir=os.replace,tempfile.mkdtemp
+            fail=[False]
+            def replace(src,dest):
+                result=original_replace(src,dest)
+                if Path(dest)==receipt and not fail[0]:
+                    fail[0]=True
+                    raise OSError(ENOSPC,'fixture wrote before acknowledgement failed')
+                return result
+            def new_folder(*a,**kw):
+                if fail[0]:
+                    raise OSError(ENOSPC,'fixture prohibits allocating new directory after failure')
+                return original_mkdir(*a,**kw)
+            with patch.object(mod.os,'replace',side_effect=replace), \
+                 patch.object(mod.tempfile,'mkdtemp',side_effect=new_folder):
+                with self.assertRaises(OSError):
+                    self.supplied(root,raw,lambda *a:self.attested(raw))
+            self.assertTrue(fail[0])
+            self.assertEqual(archive.read_bytes(),b'old archive')
+            self.assertEqual(receipt.read_bytes(),b'old receipt')
+            self.assertFalse((root/'extract'/'mm-ibkr').exists())
+            self.assertFalse(list(root.rglob('.fleet-private-*')))
+
+    def test_unexpected_successor_file_is_not_overwritten_by_local_rollback(self):
+        from errno import ENOSPC
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            archive,receipt=root/'source.tar.gz',root/'materialization.json'
+            archive.write_bytes(b'old archive')
+            receipt.write_bytes(b'old receipt')
+            foreign=root/'independent-successor'
+            foreign.write_bytes(b'independent actor put this at the archive name')
+            raw=make_archive()
+            original_replace=os.replace
+            def replace(src,dest):
+                if Path(dest)==receipt:
+                    original_replace(foreign,archive)
+                    raise OSError(ENOSPC,'fixture refused replacement')
+                return original_replace(src,dest)
+            with patch.object(mod.os,'replace',side_effect=replace):
+                with self.assertRaisesRegex(RuntimeError,'local_publication_rollback_unreconciled'):
+                    self.supplied(root,raw,lambda *a:self.attested(raw))
+            self.assertEqual(archive.read_bytes(),b'independent actor put this at the archive name')
+            self.assertEqual(receipt.read_bytes(),b'old receipt')
+            self.assertFalse((root/'extract'/'mm-ibkr').exists())
+
     def test_existing_materialization_refuses_to_overlay_a_second_source(self):
         raw=make_archive()
         with tempfile.TemporaryDirectory() as temp:

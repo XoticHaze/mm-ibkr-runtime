@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 from typing import Any, Callable, Mapping
@@ -115,6 +116,10 @@ _ARCHIVE_FIXED_PHASES = {
     "source_archive_empty": "ARCHIVE_EXTRACTION",
     "source_archive_expansion_rejected": "ARCHIVE_EXTRACTION",
     "source_root_already_exists": "LOCAL_SOURCE_SLOT",
+    "local_publication_paths_overlap": "LOCAL_SOURCE_SLOT",
+    "local_publication_previous_output_not_regular": "LOCAL_SOURCE_SLOT",
+    "local_publication_preimage_changed": "LOCAL_SOURCE_SLOT",
+    "local_publication_rollback_unreconciled": "LOCAL_SOURCE_SLOT",
 }
 
 
@@ -263,13 +268,161 @@ def _fresh_runtime_root(destination: Path) -> Path:
     return root
 
 
-def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
+def _path_identity(path: Path):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode)
+
+
+def _check_distinct_local_outputs(destination: Path, archive_output: Path, output: Path):
+    # The approved opaque caller already uses three disjoint names inside
+    # one private run area. Do not let a standalone caller publish a
+    # receipt over the archive or over any member of the staged source.
+    names = (destination.resolve() / "mm-ibkr",
+             archive_output.resolve(), output.resolve())
+    for j, name in enumerate(names):
+        for other in names[j + 1:]:
+            if name == other or name in other.parents or other in name.parents:
+                raise RuntimeError("local_publication_paths_overlap")
+
+
+class _LocalSourcePublication:
+    """Roll back our exact staged names in a private per-run workspace.
+
+    This is not an OS transaction across multiple names, authorization of a
+    receiver, or permission to replace a different writer's object. The
+    receipt remains the last success marker.
+    """
+    def __init__(self):
+        self.files = []
+        self.backups = []
+        self.runtime = None
+        self.runtime_armed = False
+
+    def install(self, staging: Path, target: Path):
+        old = _path_identity(target)
+        new = _path_identity(staging)
+        backup = None
+        if old is not None:
+            if old[2] != stat.S_IFREG:
+                raise RuntimeError("local_publication_previous_output_not_regular")
+            folder = Path(tempfile.mkdtemp(prefix=".fleet-private-rollback-", dir=target.parent))
+            backup = folder / "preimage"
+            self.backups.append((folder, backup))
+            os.link(target, backup, follow_symlinks=False)
+            if _path_identity(backup) != old:
+                raise RuntimeError("local_publication_preimage_changed")
+        if _path_identity(target) != old:
+            raise RuntimeError("local_publication_preimage_changed")
+        # Record prior to the local rename: the syscall may have installed
+        # the exact new inode before an error was observed. No network replay.
+        self.files.append((target, old, new, backup))
+        os.replace(staging, target)
+
+    def reserve_runtime(self, target: Path, staging: Path):
+        folder = Path(tempfile.mkdtemp(prefix=".fleet-private-rollback-", dir=target.parent))
+        retreat = folder / "our-tree"
+        try:
+            retreat.mkdir(mode=0o700)
+        except OSError:
+            folder.rmdir()
+            raise
+        self.runtime = (target, _path_identity(staging), folder, retreat,
+                        _path_identity(retreat))
+
+    def _restore_tree(self):
+        if self.runtime is None or not self.runtime_armed:
+            return
+        target, expected, folder, moved, reservation = self.runtime
+        current = _path_identity(target)
+        if current is None:
+            return
+        if current != expected:
+            raise RuntimeError("local_publication_runtime_changed")
+        # Reserve the retreat before publishing; a final ENOSPC may
+        # otherwise prevent making any new directory during rollback.
+        if _path_identity(moved) != reservation:
+            raise RuntimeError("local_publication_retreat_changed")
+        target.rename(moved)
+        if _path_identity(moved) != expected:
+            # Do not recursively clean a tree if it does not match the
+            # one created and published by this attempt.
+            if _path_identity(target) is None:
+                moved.rename(target)
+                folder.rmdir()
+            raise RuntimeError("local_publication_runtime_changed")
+        shutil.rmtree(moved)
+        folder.rmdir()
+
+    def rollback(self):
+        held = False
+        try:
+            self._restore_tree()
+        except (OSError, RuntimeError):
+            held = True
+        for path, old, new, backup in reversed(self.files):
+            try:
+                actual = _path_identity(path)
+                if actual == old:
+                    continue
+                if actual != new:
+                    held = True
+                    continue
+                if old is None:
+                    path.unlink()
+                elif _path_identity(backup) == old:
+                    os.replace(backup, path)
+                else:
+                    held = True
+            except OSError:
+                held = True
+        if held:
+            raise RuntimeError("local_publication_rollback_unreconciled")
+
+    def cleanup_backups(self):
+        if self.runtime is not None:
+            _, _, folder, moved, reservation = self.runtime
+            try:
+                if _path_identity(moved) == reservation:
+                    moved.rmdir()
+                folder.rmdir()
+            except OSError:
+                pass
+        for folder, backup in self.backups:
+            try:
+                backup.unlink(missing_ok=True)
+                folder.rmdir()
+            except OSError:
+                # A cleanup routine must not touch another member.
+                pass
+
+
+@contextmanager
+def _source_publication():
+    journal = _LocalSourcePublication()
+    try:
+        yield journal
+    except BaseException:
+        try:
+            journal.rollback()
+        except (OSError, RuntimeError) as cleanup_error:
+            raise RuntimeError("local_publication_rollback_unreconciled") from cleanup_error
+        raise
+    finally:
+        journal.cleanup_backups()
+
+
+def _safe_extract_github_tar(archive_path: Path, destination: Path, *, journal=None) -> Path:
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     runtime = _fresh_runtime_root(destination)
     # The archive is unpacked away from the published root. Missing or
     # malformed content must never leave a partial/old mixed checkout.
     with tempfile.TemporaryDirectory(dir=destination, prefix=".private-tree-") as work:
         staged = _extract_github_tar_in_new_private_directory(archive_path,Path(work))
+        if journal is not None:
+            journal.reserve_runtime(runtime, staged)
         _fresh_runtime_root(destination)
         # Same-mount rename. Use an exclusive reservation so a preexisting
         # empty directory does not get replaced by POSIX rename semantics.
@@ -278,6 +431,8 @@ def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
         except FileExistsError as exc:
             raise RuntimeError("source_root_already_exists") from exc
         reserved = runtime.stat(follow_symlinks=False)
+        if journal is not None:
+            journal.runtime_armed = True
         try:
             staged.rename(runtime)
         except OSError:
@@ -292,7 +447,7 @@ def _safe_extract_github_tar(archive_path: Path, destination: Path) -> Path:
 
 
 @contextmanager
-def _private_output(path: Path):
+def _private_output(path: Path, *, journal=None):
     # Restrict the inode before writing any archive/receipt bytes. A bounded
     # stream failure cannot truncate a previous complete file at this path.
     name = None
@@ -304,7 +459,10 @@ def _private_output(path: Path):
             yield out
             out.flush()
             os.fsync(out.fileno())
-        os.replace(name, path)
+        if journal is None:
+            os.replace(name, path)
+        else:
+            journal.install(Path(name), path)
         name = None
     finally:
         if name is not None:
@@ -331,112 +489,114 @@ def materialize(
     if not run_id.isdigit():
         raise RuntimeError("run_id_rejected")
 
+    _check_distinct_local_outputs(destination, archive_output, output)
     _fresh_runtime_root(destination)
-    token = token_factory()
-    archive_output.parent.mkdir(parents=True, exist_ok=True)
+    with _source_publication() as journal:
+        token = token_factory()
+        archive_output.parent.mkdir(parents=True, exist_ok=True)
 
-    digest = hashlib.sha256()
-    archive_bytes = 0
-    stream_id = ""
-    expected_bytes = 0
+        digest = hashlib.sha256()
+        archive_bytes = 0
+        stream_id = ""
+        expected_bytes = 0
 
-    with _private_output(archive_output) as out:
-        response = open_stream(authority_base, source_sha, run_id, token)
-        try:
-            headers = response.headers
-            observed_sha = _header(headers, "x-mmibkr-source-sha").lower()
-            stream_id = _header(headers, "x-mmibkr-source-stream-id")
-            transport = _header(headers, "x-mmibkr-source-transport")
-            token_exposed = _header(
-                headers, "x-mmibkr-private-source-token-exposed"
-            ).lower()
-            expected_text = _header(headers, "x-mmibkr-source-archive-bytes")
-
-            if observed_sha != source_sha:
-                raise RuntimeError("fleet_private_source_sha_header_rejected")
-            if not STREAM_ID_RE.fullmatch(stream_id):
-                raise RuntimeError("fleet_private_source_stream_id_rejected")
-            if transport != TRANSPORT:
-                raise RuntimeError("fleet_private_source_transport_rejected")
-            if token_exposed != "false":
-                raise RuntimeError("fleet_private_source_token_boundary_rejected")
-            if expected_text:
-                expected_bytes = int(expected_text)
-                if expected_bytes <= 0 or expected_bytes > MAX_ARCHIVE_BYTES:
-                    raise RuntimeError("fleet_private_source_expected_size_rejected")
-
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                archive_bytes += len(chunk)
-                if archive_bytes > MAX_ARCHIVE_BYTES:
-                    raise RuntimeError("fleet_private_source_archive_size_rejected")
-                digest.update(chunk)
-                out.write(chunk)
-            if archive_bytes <= 0:
-                raise RuntimeError("fleet_private_source_archive_empty")
-            if expected_bytes and archive_bytes != expected_bytes:
-                raise RuntimeError("fleet_private_source_archive_size_mismatch")
-        finally:
+        with _private_output(archive_output, journal=journal) as out:
+            response = open_stream(authority_base, source_sha, run_id, token)
             try:
-                response.close()
-            except Exception:
-                pass
+                headers = response.headers
+                observed_sha = _header(headers, "x-mmibkr-source-sha").lower()
+                stream_id = _header(headers, "x-mmibkr-source-stream-id")
+                transport = _header(headers, "x-mmibkr-source-transport")
+                token_exposed = _header(
+                    headers, "x-mmibkr-private-source-token-exposed"
+                ).lower()
+                expected_text = _header(headers, "x-mmibkr-source-archive-bytes")
 
-        archive_sha = digest.hexdigest()
+                if observed_sha != source_sha:
+                    raise RuntimeError("fleet_private_source_sha_header_rejected")
+                if not STREAM_ID_RE.fullmatch(stream_id):
+                    raise RuntimeError("fleet_private_source_stream_id_rejected")
+                if transport != TRANSPORT:
+                    raise RuntimeError("fleet_private_source_transport_rejected")
+                if token_exposed != "false":
+                    raise RuntimeError("fleet_private_source_token_boundary_rejected")
+                if expected_text:
+                    expected_bytes = int(expected_text)
+                    if expected_bytes <= 0 or expected_bytes > MAX_ARCHIVE_BYTES:
+                        raise RuntimeError("fleet_private_source_expected_size_rejected")
 
-        attest = attest_api(
-            authority_base,
-            run_id,
-            token_factory(),
-            {
-                "schema": ATTEST_SCHEMA,
-                "source_sha": source_sha,
-                "stream_id": stream_id,
-                "archive_sha256": archive_sha,
-                "archive_bytes": archive_bytes,
-            },
-        )
-        if (
-            attest.get("ok") is not True
-            or attest.get("private_attestation_stored") is not True
-            or str(attest.get("source_sha") or "").lower() != source_sha
-            or str(attest.get("archive_sha256") or "").lower() != archive_sha
-            or int(attest.get("archive_bytes") or 0) != archive_bytes
-            or attest.get("source_transport") != TRANSPORT
-        ):
-            raise RuntimeError("fleet_private_source_attestation_rejected")
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    archive_bytes += len(chunk)
+                    if archive_bytes > MAX_ARCHIVE_BYTES:
+                        raise RuntimeError("fleet_private_source_archive_size_rejected")
+                    digest.update(chunk)
+                    out.write(chunk)
+                if archive_bytes <= 0:
+                    raise RuntimeError("fleet_private_source_archive_empty")
+                if expected_bytes and archive_bytes != expected_bytes:
+                    raise RuntimeError("fleet_private_source_archive_size_mismatch")
+            finally:
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
-        # Retain the previous complete archive until the same-stream attestation
-        # and the new runtime tree are complete. Receipt still publishes last.
-        out.flush()
-        source_root = _safe_extract_github_tar(Path(out.name), destination)
-    result = {
-        "schema": "mmibkr.attested_source_materialization.v3",
-        "ok": True,
-        "source_ref": source_sha,
-        "source_sha": source_sha,
-        "source_archive_sha256": archive_sha,
-        "source_archive_bytes": archive_bytes,
-        "source_archive_path": str(archive_output),
-        "source_root": str(source_root),
-        "source_transport": TRANSPORT,
-        "fleet_authority_base": authority_base,
-        "caller_run_id": run_id,
-        "source_stream_id": stream_id,
-        "private_source_attestation_verified": True,
-        "runtime_private_repository_token_used": False,
-        "fleet_private_source_credential_used": True,
-        "fleet_private_source_credential_exposed": False,
-        "broker_credentials_used": False,
-        "public_plaintext_emitted": False,
-        "live_execution_allowed": False,
-    }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with _private_output(output) as out:
-        out.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))
-    return result
+            archive_sha = digest.hexdigest()
+
+            attest = attest_api(
+                authority_base,
+                run_id,
+                token_factory(),
+                {
+                    "schema": ATTEST_SCHEMA,
+                    "source_sha": source_sha,
+                    "stream_id": stream_id,
+                    "archive_sha256": archive_sha,
+                    "archive_bytes": archive_bytes,
+                },
+            )
+            if (
+                attest.get("ok") is not True
+                or attest.get("private_attestation_stored") is not True
+                or str(attest.get("source_sha") or "").lower() != source_sha
+                or str(attest.get("archive_sha256") or "").lower() != archive_sha
+                or int(attest.get("archive_bytes") or 0) != archive_bytes
+                or attest.get("source_transport") != TRANSPORT
+            ):
+                raise RuntimeError("fleet_private_source_attestation_rejected")
+
+            # Retain the previous complete archive until the same-stream attestation
+            # and the new runtime tree are complete. Receipt still publishes last.
+            out.flush()
+            source_root = _safe_extract_github_tar(Path(out.name), destination, journal=journal)
+        result = {
+            "schema": "mmibkr.attested_source_materialization.v3",
+            "ok": True,
+            "source_ref": source_sha,
+            "source_sha": source_sha,
+            "source_archive_sha256": archive_sha,
+            "source_archive_bytes": archive_bytes,
+            "source_archive_path": str(archive_output),
+            "source_root": str(source_root),
+            "source_transport": TRANSPORT,
+            "fleet_authority_base": authority_base,
+            "caller_run_id": run_id,
+            "source_stream_id": stream_id,
+            "private_source_attestation_verified": True,
+            "runtime_private_repository_token_used": False,
+            "fleet_private_source_credential_used": True,
+            "fleet_private_source_credential_exposed": False,
+            "broker_credentials_used": False,
+            "public_plaintext_emitted": False,
+            "live_execution_allowed": False,
+        }
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with _private_output(output, journal=journal) as out:
+            out.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))
+        return result
 
 
 def main() -> int:
