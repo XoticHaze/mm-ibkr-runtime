@@ -206,6 +206,34 @@ class FleetPrivateSourceConsumerTests(unittest.TestCase):
             self.assertFalse((root/'extract'/'mm-ibkr').exists())
             self.assertFalse((root/'materialization.json').exists())
 
+    def test_archive_cannot_silently_replace_duplicate_source_file(self):
+        raw=io.BytesIO()
+        with tarfile.open(fileobj=raw,mode="w:gz") as tf:
+            for path, payload in (("source/Dockerfile.bot",b"regular template"),
+                                  ("source/sample.txt",b"first ordinary file"),
+                                  ("source/sample.txt",b"second ordinary file")):
+                t=tarfile.TarInfo(path);t.size=len(payload)
+                tf.addfile(t,io.BytesIO(payload))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);a=root/'snapshot.tar.gz';a.write_bytes(raw.getvalue())
+            with self.assertRaisesRegex(RuntimeError,'source_archive_duplicate_path_rejected'):
+                mod._safe_extract_github_tar(a,root/'destination')
+            self.assertFalse((root/'destination'/'mm-ibkr').exists())
+
+    def test_directory_headers_count_toward_stream_member_limit(self):
+        raw=io.BytesIO()
+        with tarfile.open(fileobj=raw,mode="w:gz") as tf:
+            for n in ("source", "source/alpha", "source/beta"):
+                t=tarfile.TarInfo(n);t.type=tarfile.DIRTYPE;tf.addfile(t)
+            payload=b"ordinary template"
+            t=tarfile.TarInfo('source/Dockerfile.bot');t.size=len(payload);tf.addfile(t,io.BytesIO(payload))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);a=root/'snapshot.tar.gz';a.write_bytes(raw.getvalue())
+            with patch.object(mod,'MAX_MEMBERS',3,create=True):
+                with self.assertRaisesRegex(RuntimeError,'source_archive_member_budget_rejected'):
+                    mod._safe_extract_github_tar(a,root/'destination')
+            self.assertFalse((root/'destination'/'mm-ibkr').exists())
+
     def test_existing_materialization_refuses_to_overlay_a_second_source(self):
         raw=make_archive()
         with tempfile.TemporaryDirectory() as temp:

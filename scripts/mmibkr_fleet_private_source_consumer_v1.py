@@ -30,6 +30,7 @@ DEFAULT_AUTHORITY_BASE = "https://fleet-authority.slenderiq.workers.dev"
 MAX_ARCHIVE_BYTES = 150 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 500 * 1024 * 1024
 MAX_FILES = 20000
+MAX_MEMBERS = 2 * MAX_FILES + 512
 STREAM_ID_RE = re.compile(r"^[0-9a-f-]{36}$")
 
 
@@ -160,26 +161,31 @@ def _extract_github_tar_in_new_private_directory(archive_path: Path, destination
     total = 0
     files = 0
 
-    with tarfile.open(archive_path, mode="r:gz") as tf:
-        members = tf.getmembers()
-        if not members:
-            raise RuntimeError("source_archive_empty")
-
-        top_parts: set[str] = set()
-        for member in members:
+    # The entire replay is still private and unpublished. Validate each
+    # streamed header before extraction rather than populating the full
+    # header list before either of the output budgets is checked.
+    seen: set[tuple[str, ...]] = set()
+    first_root = None
+    target_root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, mode="r|gz") as tf:
+        for count, member in enumerate(tf,1):
+            if count > MAX_MEMBERS:
+                raise RuntimeError("source_archive_member_budget_rejected")
             path = Path(member.name)
             if path.is_absolute() or ".." in path.parts or not path.parts:
                 raise RuntimeError("source_archive_path_rejected")
-            top_parts.add(path.parts[0])
+            if first_root is None:
+                first_root = path.parts[0]
+            if first_root != path.parts[0]:
+                raise RuntimeError("source_archive_single_root_required")
+            if path.parts in seen:
+                raise RuntimeError("source_archive_duplicate_path_rejected")
+            seen.add(path.parts)
             if member.issym() or member.islnk() or member.isdev():
                 raise RuntimeError("source_archive_special_member_rejected")
-        if len(top_parts) != 1:
-            raise RuntimeError("source_archive_single_root_required")
-
-        target_root.mkdir(parents=True, exist_ok=True)
-        for member in members:
-            path = Path(member.name)
             if len(path.parts) == 1:
+                if not member.isdir():
+                    raise RuntimeError("source_archive_single_root_required")
                 continue
             relative = Path(*path.parts[1:])
             target = (target_root / relative).resolve()
@@ -198,12 +204,14 @@ def _extract_github_tar_in_new_private_directory(archive_path: Path, destination
             if handle is None:
                 raise RuntimeError("source_archive_member_unreadable")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("wb") as out:
-                shutil.copyfileobj(handle, out, length=1024 * 1024)
+            with handle, target.open("xb") as out:
+                shutil.copyfileobj(handle,out,length=1024*1024)
             try:
-                os.chmod(target, int(member.mode) & 0o777)
+                os.chmod(target,int(member.mode)&0o777)
             except OSError:
                 pass
+    if first_root is None:
+        raise RuntimeError("source_archive_empty")
 
     if files <= 0 or not (target_root / "Dockerfile.bot").is_file():
         raise RuntimeError("source_archive_runtime_root_incomplete")
