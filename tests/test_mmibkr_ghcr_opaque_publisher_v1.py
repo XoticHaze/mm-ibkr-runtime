@@ -2,10 +2,13 @@
 
 Only synthetic source IDs; no private source, token or registry mutation.
 """
+import ast
+from contextlib import redirect_stdout
 import io
 import re
 import json
 import os
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -125,6 +128,39 @@ class OpaquePublisherSourceTests(unittest.TestCase):
             r"(?<![a-f0-9])[a-f0-9]{40}(?![a-f0-9])",
             source + Path(__file__).read_text(encoding="utf-8"),
         ))
+
+
+class OpaquePublisherTerminalTests(unittest.TestCase):
+    def run_at_process_boundary(self, publish):
+        path = Path(app.__file__)
+        source = ast.parse(path.read_bytes())
+        guard = source.body[-1]
+        self.assertIsInstance(guard, ast.If)
+        scope = dict(vars(app), __name__="__main__", publish=publish)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+            exec(compile(ast.Module(body=[guard], type_ignores=[]), str(path), "exec"), scope)
+        return stopped.exception.code, output.getvalue().splitlines()
+
+    def test_verified_inner_completion_remains_zero_without_contradictory_hold(self):
+        def verified_pull_complete():
+            print("PI_GHCR_PRIVATE_DIGEST_READBACK=PASS")
+            return 0
+        self.assertEqual(self.run_at_process_boundary(verified_pull_complete),
+                         (0, ["PI_GHCR_PRIVATE_DIGEST_READBACK=PASS"]))
+
+    def test_expected_hold_preserves_exact_existing_status_fields(self):
+        def admission_held():
+            raise app.Held("CANDIDATE_POLICY")
+        self.assertEqual(self.run_at_process_boundary(admission_held),
+                         (1, ["PI_GHCR_PUBLISH_STATUS=HELD",
+                              "PI_GHCR_HELD_STAGE=CANDIDATE_POLICY"]))
+
+    def test_unexpected_error_keeps_exception_text_out_of_public_terminal(self):
+        def failed():
+            raise RuntimeError("synthetic-transport-body-must-not-be-reprinted")
+        self.assertEqual(self.run_at_process_boundary(failed),
+                         (1, ["PI_GHCR_PUBLISH_STATUS=HELD", "PI_GHCR_HELD_STAGE=INTERNAL"]))
 
 
 if __name__ == "__main__":
