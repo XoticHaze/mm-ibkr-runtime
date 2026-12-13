@@ -266,5 +266,80 @@ class OpaquePublisherTerminalTests(unittest.TestCase):
                          (1, ["PI_GHCR_PUBLISH_STATUS=HELD", "PI_GHCR_HELD_STAGE=INTERNAL"]))
 
 
+class SanitizedReceiptAttemptContract(unittest.TestCase):
+    def test_receipt_job_matches_the_existing_first_attempt_only_publisher(self):
+        workflow = (Path(__file__).resolve().parents[1]
+                    / ".github/workflows/mmibkr-ghcr-opaque-publish-r1.yml").read_text()
+        receipt = workflow.split("  sanitized-receipt:", 1)[1]
+        line = next(row.strip() for row in receipt.splitlines() if row.lstrip().startswith("if:"))
+        self.assertIn("github.event_name == 'push'", line)
+        self.assertIn("github.run_attempt == '1'", line)
+        self.assertIn("always()", line)
+
+    @unittest.skipUnless(os.name == "posix", "receipt job runs on POSIX")
+    def test_receipt_step_preserves_the_first_attempt_in_a_real_local_git_repo(self):
+        from textwrap import dedent
+        import shutil
+        import subprocess
+        import tempfile
+
+        if not shutil.which("git") or not shutil.which("bash"):
+            self.skipTest("receipt job requires local Git and Bash")
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/mmibkr-ghcr-opaque-publish-r1.yml").read_text()
+        job = workflow.split("  sanitized-receipt:", 1)[1]
+        script = dedent(job.split("        run: |", 1)[1]).lstrip()
+        with tempfile.TemporaryDirectory(prefix="opaque-receipt-fixture-") as tmp:
+            home = Path(tmp)
+            bare, work = home / "fixture.git", home / "work"
+            env = {
+                "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
+                "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0",
+                "GITHUB_RUN_ID": "1000000001",
+            }
+            if not shutil.which("python", path=env["PATH"]):
+                self.skipTest("receipt step requires python in the fixture PATH")
+
+            def git(*args, cwd=home):
+                return subprocess.check_output(["git", *args], cwd=cwd, env=env,
+                                               stderr=subprocess.STDOUT, timeout=12).strip()
+
+            git("init", "--quiet", "--bare", "--initial-branch=main", str(bare))
+            git("clone", "--quiet", str(bare), str(work))
+            git("config", "user.name", "Local fixture", cwd=work)
+            git("config", "user.email", "fixture@example.invalid", cwd=work)
+            git("commit", "--quiet", "--allow-empty", "-m", "local fixture", cwd=work)
+            git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=work)
+
+            def receipt(result, attempt=None):
+                inputs = dict(env, PUBLISH_JOB_RESULT=result)
+                if attempt is not None:
+                    inputs["GITHUB_RUN_ATTEMPT"] = attempt
+                return subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
+                    text=True, capture_output=True, env=inputs, cwd=work, timeout=15)
+
+            out = receipt("success", "1")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            path = "rendezvous/receipts/mmibkr-ghcr-opaque-publish-r1.json"
+            original = git("--git-dir", str(bare), "rev-parse", "refs/heads/main")
+            data = (work / path).read_bytes()
+            self.assertEqual(json.loads(data)["workflow_run_id"], env["GITHUB_RUN_ID"])
+            self.assertEqual(json.loads(data)["result"], "published_private_image")
+            for attempt in ("2", None):
+                rejected = receipt("failure", attempt)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("publisher receipt is first attempt only", rejected.stderr)
+                self.assertEqual((work / path).read_bytes(), data)
+                self.assertEqual(git("--git-dir", str(bare), "rev-parse", "refs/heads/main"), original)
+                self.assertEqual(git("status", "--porcelain", cwd=work), b"")
+            # A genuine first attempt with a different ID still posts its
+            # original outcome through the same step and fixed receipt schema.
+            env["GITHUB_RUN_ID"] = "1000000002"
+            another = receipt("failure", "1")
+            self.assertEqual(another.returncode, 0, another.stderr)
+            self.assertEqual(json.loads((work / path).read_bytes())["result"], "not_published")
+
+
 if __name__ == "__main__":
     unittest.main()

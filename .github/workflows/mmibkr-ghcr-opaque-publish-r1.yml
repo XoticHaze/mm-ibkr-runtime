@@ -63,7 +63,9 @@ jobs:
           python scripts/mmibkr_ghcr_opaque_publish_v1.py
 
   sanitized-receipt:
-    if: ${{ always() && github.event_name == 'push' }}
+    # The publisher admits only attempt one. A rejected rerun must not replace
+    # that immutable attempt's public outcome under the unchanged run ID.
+    if: ${{ always() && github.event_name == 'push' && github.run_attempt == '1' }}
     needs: [image-only-publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -82,6 +84,8 @@ jobs:
           import os
           from pathlib import Path
 
+          if os.environ.get('GITHUB_RUN_ATTEMPT') != '1':
+              raise SystemExit('publisher receipt is first attempt only')
           result = os.environ.get('PUBLISH_JOB_RESULT', '')
           if result not in {'success', 'failure', 'cancelled', 'skipped'}:
               raise SystemExit('publisher job status unavailable')
