@@ -148,7 +148,7 @@ def classify_materialization_error(exc: Exception) -> str:
     if type(exc) is not RuntimeError:
         return "SOURCE_VAULT_MATERIALIZATION_UNCLASSIFIED"
     message = str(exc)
-    match = re.fullmatch(r"fleet_private_source_(stream|attest)_http_(401|403|404|413|429|500|502|503|504):[\s\S]*", message)
+    match = re.fullmatch(r"fleet_private_source_(stream|attest)_http_(400|401|403|404|409|410|413|422|429|500|502|503|504):[\s\S]*", message)
     if match:
         return "SOURCE_VAULT_" + match.group(1).upper() + "_HTTP_" + match.group(2)
     classified = {

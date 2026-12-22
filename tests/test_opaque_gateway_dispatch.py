@@ -37,4 +37,7 @@ class Dispatch(unittest.TestCase):
         with patch.dict(os.environ,ENV,clear=True),patch.object(app,"private_candidate",return_value=C),patch.object(app,"materialize",side_effect=RuntimeError("fleet_private_source_attest_http_403:SECRET")):
             with self.assertRaises(app.Held) as error:app.publish()
             self.assertEqual(error.exception.stage,"SOURCE_VAULT_ATTEST_HTTP_403")
+        for stage in ("stream","attest"):
+            for code in (400,409,410,422):
+                self.assertEqual(app.classify_materialization_error(RuntimeError(f"fleet_private_source_{stage}_http_{code}:SECRET")),f"SOURCE_VAULT_{stage.upper()}_HTTP_{code}")
 if __name__=="__main__":unittest.main()
