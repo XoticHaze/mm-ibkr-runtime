@@ -30,6 +30,13 @@ class Producer(unittest.TestCase):
             with patch.object(p,"urlopen",side_effect=err):
                 with self.assertRaisesRegex(p.GatewayHeld,f"GATEWAY_PUBLISHER_IDENTITY_HTTP_{code}$"):p.verify_publisher_identity("fixture")
                 with self.assertRaisesRegex(p.GatewayHeld,f"GATEWAY_PACKAGE_METADATA_HTTP_{code}$"):p.verify_package("fixture",C)
+    def test_exact_assembly_reason_is_closed_allowlist(self):
+        import subprocess,json
+        for value,expected in (("OCI_IMAGE_RUNTIME_CONFIG_CHANGED","GATEWAY_EXACT_OCI_ASSEMBLY_OCI_IMAGE_RUNTIME_CONFIG_CHANGED"),("SECRET_SOURCE_012345","GATEWAY_EXACT_OCI_ASSEMBLY")):
+            result=subprocess.CompletedProcess([],2,json.dumps({"status":"HELD","reason":value}).encode(),b"private-secret")
+            with patch.object(p.subprocess,"run",return_value=result):
+                with self.assertRaisesRegex(p.GatewayHeld,expected+"$"):
+                    p.run(["fixture"],pathlib.Path("/tmp"),"GATEWAY_EXACT_OCI_ASSEMBLY")
     def test_exact_raw_digest(self):
         b=b'{"sample":"fixed"}';d=p.hashed(b)
         self.assertEqual(p.exact_raw(b,d),b)
