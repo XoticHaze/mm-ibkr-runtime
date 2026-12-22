@@ -1,0 +1,20 @@
+{
+  "schema": "mmibkr.ghcr_existing_opaque_publisher_terminal_reconciliation.v1",
+  "workflow_run_id": "51048487425",
+  "publisher_job_id": "157614440516",
+  "previous_sanitized_receipt_git_blob": "ba0a690987f4944b51693d3f7b0b91476f2aefe8",
+  "actual_publisher_pass_markers": [
+    "PI_GHCR_PRIVATE_IMAGE_PUBLISHED=PASS",
+    "PI_GHCR_PRIVATE_DIGEST_READBACK=PASS",
+    "PI_GHCR_BROKER_OR_PI_MUTATIONS=NONE"
+  ],
+  "subsequent_incorrect_terminal": "PI_GHCR_HELD_STAGE=INTERNAL",
+  "cause": "SystemExit successful status was caught by BaseException in prior wrapper",
+  "repaired_source_merge": "5554e30ca9b015e8c3728d0eda33c09e92779c46",
+  "private_source_id_emitted": false,
+  "private_image_digest_emitted": false,
+  "republish_authorized": false,
+  "broker_mutation": false,
+  "pi_bot_replaced": false,
+  "source_of_truth": "actual job log and publisher verified direct registry readback; independent private digest readback pending"
+}
