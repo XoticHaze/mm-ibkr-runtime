@@ -4,6 +4,6 @@
   "source_selector": "private_owned_current_candidate",
   "candidate_sha_included": false,
   "broker_or_pi_runtime_mutation_authorized": false,
-  "retry_sequence": 6,
-  "retry_reason": "owner_approved_current_scoped_role_and_minimized_input"
+  "retry_sequence": 7,
+  "retry_reason": "verified_same_candidate_stream_grant_attestation_correction"
 }
