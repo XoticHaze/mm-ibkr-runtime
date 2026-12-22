@@ -4,5 +4,6 @@
   "credential_alias": "MMIBKR_GHCR_PRIVATE_PUSH_PAT",
   "private_source_sha_included": false,
   "ghcr_mutation_authorized": false,
-  "sanitized_receipt_requested": true
+  "sanitized_receipt_requested": true,
+  "probe_sequence": 2
 }
