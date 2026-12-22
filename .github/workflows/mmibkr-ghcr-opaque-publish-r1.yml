@@ -12,6 +12,9 @@ on:
       - '.github/workflows/mmibkr-ghcr-opaque-publish-r1.yml'
       - 'scripts/mmibkr_ghcr_opaque_publish_v1.py'
       - 'tests/test_mmibkr_ghcr_opaque_publisher_v1.py'
+      - 'scripts/gateway_opaque_producer.py'
+      - 'tests/test_gateway_opaque_producer.py'
+      - 'tests/test_opaque_gateway_dispatch.py'
 
 concurrency:
   group: mmibkr-ghcr-opaque-publish-r1
@@ -32,8 +35,8 @@ jobs:
       - name: Verify opaque publisher contract and no private source identifiers
         run: |
           set -euo pipefail
-          python -m py_compile scripts/mmibkr_ghcr_opaque_publish_v1.py
-          python -m unittest -v tests.test_mmibkr_ghcr_opaque_publisher_v1
+          python -m py_compile scripts/mmibkr_ghcr_opaque_publish_v1.py scripts/gateway_opaque_producer.py
+          python -m unittest -v tests.test_mmibkr_ghcr_opaque_publisher_v1 tests.test_gateway_opaque_producer tests.test_opaque_gateway_dispatch
 
   image-only-publish:
     if: ${{ github.event_name == 'push' }}
