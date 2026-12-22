@@ -4,6 +4,6 @@
   "source_selector": "private_owned_current_candidate",
   "candidate_sha_included": false,
   "broker_or_pi_runtime_mutation_authorized": false,
-  "retry_sequence": 10,
-  "retry_reason": "actual_isolated_assembler_cli_repaired_and_bounded_diagnostics"
+  "retry_sequence": 11,
+  "retry_reason": "actual_public_parent_repeated_layer_verified_and_repaired"
 }
