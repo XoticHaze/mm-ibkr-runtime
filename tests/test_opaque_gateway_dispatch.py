@@ -10,6 +10,19 @@ C={"schema":"mmibkr.pi_ghcr_opaque_candidate.v2","role":"GATEWAY","profile":gw.P
     "publication_only":True,"broker_authorized":False}
 ENV={"GITHUB_EVENT_NAME":"push","GITHUB_RUN_ID":"123456789","RUNNER_ARCH":"ARM64","MMIBKR_GHCR_PRIVATE_PUSH_PAT":"fixture-pat"}
 class Dispatch(unittest.TestCase):
+    def test_success_terminal_does_not_catch_own_exit(self):
+        out=io.StringIO()
+        with patch.object(app,"publish",return_value=0),contextlib.redirect_stdout(out):
+            self.assertEqual(app.main(),0)
+        self.assertNotIn("HELD",out.getvalue())
+        with patch.object(app,"publish",side_effect=app.Held("FIXED_STAGE")),contextlib.redirect_stdout(out):
+            self.assertEqual(app.main(),1)
+        self.assertIn("PI_GHCR_HELD_STAGE=FIXED_STAGE",out.getvalue())
+        out=io.StringIO()
+        with patch.object(app,"publish",side_effect=RuntimeError("SECRET")),contextlib.redirect_stdout(out):
+            self.assertEqual(app.main(),1)
+        self.assertIn("PI_GHCR_HELD_STAGE=INTERNAL",out.getvalue())
+        self.assertNotIn("SECRET",out.getvalue())
     def test_gateway_response_and_legacy_fence(self):
         with patch.object(app,"_oidc_token",return_value="fixture"),patch.object(app,"urlopen",return_value=_Response(C)):
             self.assertEqual(app.private_candidate("123456789"),C)
