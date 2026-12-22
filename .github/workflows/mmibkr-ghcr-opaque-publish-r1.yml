@@ -38,6 +38,33 @@ jobs:
           python -m py_compile scripts/mmibkr_ghcr_opaque_publish_v1.py scripts/gateway_opaque_producer.py
           python -m unittest -v tests.test_mmibkr_ghcr_opaque_publisher_v1 tests.test_gateway_opaque_producer tests.test_opaque_gateway_dispatch
 
+
+      - name: Read only actual public ARM64 parent descriptors
+        if: github.event_name == 'pull_request' && github.head_ref == 'review/gateway-public-parent-metadata-20261222'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import subprocess,hashlib,json,collections
+          repo='ghcr.io/code-hustler-ft3d/ibg-controller'
+          pin='sha256:2e4f4911991386e941f6e95d58ee38a8242474dd3be239f21ad82557d24b4368'
+          def read(d):
+              raw=subprocess.check_output(['skopeo','inspect','--raw','docker://'+repo+'@'+d],timeout=60)
+              if 'sha256:'+hashlib.sha256(raw).hexdigest()!=d:
+                  if raw.endswith(b'\n') and 'sha256:'+hashlib.sha256(raw[:-1]).hexdigest()==d: raw=raw[:-1]
+                  else: raise SystemExit('PUBLIC_PARENT_DIGEST_HELD')
+              return json.loads(raw)
+          index=read(pin)
+          rows=[x for x in index['manifests'] if x.get('platform',{}).get('architecture')=='arm64' and x.get('platform',{}).get('os')=='linux']
+          if len(rows)!=1:raise SystemExit('PUBLIC_PARENT_ARM64_NOT_UNIQUE')
+          arm=read(rows[0]['digest'])
+          count=collections.Counter(x['digest'] for x in arm['layers'])
+          print('PUBLIC_PARENT_LAYER_REFERENCES='+str(len(arm['layers'])))
+          print('PUBLIC_PARENT_UNIQUE_LAYER_BLOBS='+str(len(count)))
+          print('PUBLIC_PARENT_REPEATED_REFERENCES='+str(sum(v-1 for v in count.values())))
+          print('PUBLIC_PARENT_TOTAL_DESCRIPTOR_BYTES='+str(sum(x['size'] for x in arm['layers'])))
+          PY
+
   image-only-publish:
     if: ${{ github.event_name == 'push' }}
     needs: [source-contract]
