@@ -317,15 +317,18 @@ def publish() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
     try:
-        sys.exit(publish())
+        return publish()
     except Held as exc:
         print("PI_GHCR_PUBLISH_STATUS=HELD")
         print("PI_GHCR_HELD_STAGE=" + exc.stage)
-        sys.exit(1)
+        return 1
     except BaseException:
         # Do not allow upstream GitHub/Docker traceback paths to disclose source.
         print("PI_GHCR_PUBLISH_STATUS=HELD")
         print("PI_GHCR_HELD_STAGE=INTERNAL")
-        sys.exit(1)
+        return 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())
