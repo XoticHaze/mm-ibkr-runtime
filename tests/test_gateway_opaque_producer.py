@@ -32,7 +32,7 @@ class Producer(unittest.TestCase):
                 with self.assertRaisesRegex(p.GatewayHeld,f"GATEWAY_PACKAGE_METADATA_HTTP_{code}$"):p.verify_package("fixture",C)
     def test_exact_assembly_reason_is_closed_allowlist(self):
         import subprocess,json
-        for value,expected in (("OCI_IMAGE_RUNTIME_CONFIG_CHANGED","GATEWAY_EXACT_OCI_ASSEMBLY_OCI_IMAGE_RUNTIME_CONFIG_CHANGED"),("SECRET_SOURCE_012345","GATEWAY_EXACT_OCI_ASSEMBLY")):
+        for value,expected in (("OCI_IMAGE_RUNTIME_CONFIG_CHANGED","GATEWAY_EXACT_OCI_ASSEMBLY_OCI_IMAGE_RUNTIME_CONFIG_CHANGED"),("OCI_LOCAL_FILE_EXISTS","GATEWAY_EXACT_OCI_ASSEMBLY_OCI_LOCAL_FILE_EXISTS"),("SECRET_SOURCE_012345","GATEWAY_EXACT_OCI_ASSEMBLY")):
             result=subprocess.CompletedProcess([],2,json.dumps({"status":"HELD","reason":value}).encode(),b"private-secret")
             with patch.object(p.subprocess,"run",return_value=result):
                 with self.assertRaisesRegex(p.GatewayHeld,expected+"$"):
