@@ -22,6 +22,14 @@ class Producer(unittest.TestCase):
         p.verify_credential_scope({"X-OAuth-Scopes":"read:packages, write:packages"})
         for h in ({},{"X-OAuth-Scopes":"read:packages"},{"X-OAuth-Scopes":"repo"}):
             with self.assertRaises(p.GatewayHeld):p.verify_credential_scope(h)
+    def test_metadata_request_matches_existing_audit_and_sanitizes_errors(self):
+        q=p.private_metadata_request("https://api.github.com/user","fixture")
+        self.assertEqual(q.get_header("X-github-api-version"),"2022-11-28")
+        for code in (401,403,404,429):
+            err=p.HTTPError(q.full_url,code,"SECRET",{},None)
+            with patch.object(p,"urlopen",side_effect=err):
+                with self.assertRaisesRegex(p.GatewayHeld,f"GATEWAY_PUBLISHER_IDENTITY_HTTP_{code}$"):p.verify_publisher_identity("fixture")
+                with self.assertRaisesRegex(p.GatewayHeld,f"GATEWAY_PACKAGE_METADATA_HTTP_{code}$"):p.verify_package("fixture",C)
     def test_exact_raw_digest(self):
         b=b'{"sample":"fixed"}';d=p.hashed(b)
         self.assertEqual(p.exact_raw(b,d),b)

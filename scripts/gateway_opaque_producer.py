@@ -7,7 +7,7 @@ tests and verifier. Build uses content-addressed OCI layers, never starts a JVM.
 from __future__ import annotations
 import hashlib, json, os, pathlib, re, stat, subprocess, sys
 from urllib.request import urlopen, Request
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 
 UPSTREAM_REPO="ghcr.io/code-hustler-ft3d/ibg-controller"
@@ -55,9 +55,14 @@ def checked_metadata(obj,candidate):
 def verify_credential_scope(headers):
     scopes={part.strip().lower() for part in str(headers.get("X-OAuth-Scopes") or "").split(",")}
     need("write:packages" in scopes,"GATEWAY_EXISTING_PUBLISHER_WRITE_SCOPE_UNVERIFIED")
+def private_metadata_request(url,pat):
+    return Request(url,headers={"Authorization":"Bearer "+pat,
+        "Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28",
+        "User-Agent":"mmibkr-opaque-gateway-publisher"})
+def metadata_http_stage(prefix,exc):
+    return prefix+"_HTTP_"+str(exc.code if exc.code in {400,401,403,404,409,422,429,500,502,503,504} else "OTHER")
 def verify_publisher_identity(pat):
-    req=Request("https://api.github.com/user",headers={"Authorization":"Bearer "+pat,
-        "Accept":"application/vnd.github+json","User-Agent":"mmibkr-opaque-gateway-publisher"})
+    req=private_metadata_request("https://api.github.com/user",pat)
     try:
         with urlopen(req,timeout=25) as r:
             verify_credential_scope(r.headers)
@@ -65,17 +70,21 @@ def verify_publisher_identity(pat):
             obj=json.loads(raw)
             need(type(obj) is dict and str(obj.get("login") or "").lower()=="xotichaze","GATEWAY_PUBLISHER_IDENTITY")
     except GatewayHeld:raise
+    except HTTPError as exc:raise GatewayHeld(metadata_http_stage("GATEWAY_PUBLISHER_IDENTITY",exc)) from None
+    except (URLError,TimeoutError):raise GatewayHeld("GATEWAY_PUBLISHER_IDENTITY_TRANSPORT") from None
+    except (ValueError,TypeError):raise GatewayHeld("GATEWAY_PUBLISHER_IDENTITY_RESPONSE") from None
     except Exception:raise GatewayHeld("GATEWAY_PUBLISHER_IDENTITY_UNVERIFIED") from None
 def verify_package(pat,candidate):
     name=candidate["target_registry"].split("/")[-1]
-    req=Request("https://api.github.com/users/XoticHaze/packages/container/"+name,
-        headers={"Authorization":"Bearer "+pat,"Accept":"application/vnd.github+json",
-                 "User-Agent":"mmibkr-opaque-gateway-publisher"})
+    req=private_metadata_request("https://api.github.com/users/XoticHaze/packages/container/"+name,pat)
     try:
         with urlopen(req,timeout=25) as r:
             raw=r.read(65537);need(len(raw)<=65536,"GATEWAY_PACKAGE_METADATA_LIMIT")
             obj=json.loads(raw)
     except GatewayHeld:raise
+    except HTTPError as exc:raise GatewayHeld(metadata_http_stage("GATEWAY_PACKAGE_METADATA",exc)) from None
+    except (URLError,TimeoutError):raise GatewayHeld("GATEWAY_PACKAGE_METADATA_TRANSPORT") from None
+    except (ValueError,TypeError):raise GatewayHeld("GATEWAY_PACKAGE_METADATA_RESPONSE") from None
     except Exception:raise GatewayHeld("GATEWAY_PACKAGE_METADATA_UNAVAILABLE") from None
     checked_metadata(obj,candidate)
 def run(argv,scratch,stage,timeout=120,stdin=None,extra=None):
