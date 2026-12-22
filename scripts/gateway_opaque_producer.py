@@ -52,6 +52,20 @@ def checked_metadata(obj,candidate):
     name=candidate["target_registry"].split("/")[-1]
     need(type(obj) is dict and obj.get("name")==name and obj.get("id")==candidate["package_id"]
          and obj.get("visibility")=="private","GATEWAY_PRIVATE_PACKAGE_IDENTITY")
+def verify_credential_scope(headers):
+    scopes={part.strip().lower() for part in str(headers.get("X-OAuth-Scopes") or "").split(",")}
+    need("write:packages" in scopes,"GATEWAY_EXISTING_PUBLISHER_WRITE_SCOPE_UNVERIFIED")
+def verify_publisher_identity(pat):
+    req=Request("https://api.github.com/user",headers={"Authorization":"Bearer "+pat,
+        "Accept":"application/vnd.github+json","User-Agent":"mmibkr-opaque-gateway-publisher"})
+    try:
+        with urlopen(req,timeout=25) as r:
+            verify_credential_scope(r.headers)
+            raw=r.read(65537);need(len(raw)<=65536,"GATEWAY_PUBLISHER_IDENTITY_LIMIT")
+            obj=json.loads(raw)
+            need(type(obj) is dict and str(obj.get("login") or "").lower()=="xotichaze","GATEWAY_PUBLISHER_IDENTITY")
+    except GatewayHeld:raise
+    except Exception:raise GatewayHeld("GATEWAY_PUBLISHER_IDENTITY_UNVERIFIED") from None
 def verify_package(pat,candidate):
     name=candidate["target_registry"].split("/")[-1]
     req=Request("https://api.github.com/users/XoticHaze/packages/container/"+name,
@@ -170,6 +184,7 @@ def build_verified(root,scratch,candidate):
     return out,proof["image_manifest_digest"]
 def publish_gateway_overlay(root,scratch,candidate,pat):
     validate_candidate(candidate)
+    verify_publisher_identity(pat)
     verify_package(pat,candidate) # Check fixed owner-enrolled private package before build.
     layout,manifest=build_verified(root,scratch,candidate)
     verify_package(pat,candidate) # Recheck immediately before the only mutation.
