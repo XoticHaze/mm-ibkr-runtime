@@ -121,6 +121,13 @@ def private_candidate(run_id: str):
         raise Held("PRIVATE_CANDIDATE_HTTP_" + status + "_" + classification)
     except Exception:
         raise Held("PRIVATE_CANDIDATE_TRANSPORT")
+    if type(obj) is dict and obj.get("schema")=="mmibkr.pi_ghcr_opaque_candidate.v2":
+        # Same authenticated private candidate endpoint, separately scoped role.
+        from scripts.gateway_opaque_producer import GatewayHeld, validate_candidate
+        try:
+            return validate_candidate(obj)
+        except GatewayHeld as exc:
+            raise Held(str(exc)) from None
     if (type(obj) is not dict
             or obj.get("schema") != "mmibkr.pi_ghcr_opaque_candidate.v1"
             or obj.get("broker_authorized") is not False
@@ -130,6 +137,42 @@ def private_candidate(run_id: str):
         raise Held("CANDIDATE_POLICY")
     return str(obj["source_sha"])
 
+
+
+def classify_materialization_error(exc: Exception) -> str:
+    """Map only exact local error prefixes to public-safe categorical markers."""
+    if isinstance(exc, TimeoutError):
+        return "SOURCE_VAULT_TIMEOUT"
+    if isinstance(exc, OSError):
+        return "SOURCE_VAULT_IO"
+    if type(exc) is not RuntimeError:
+        return "SOURCE_VAULT_MATERIALIZATION_UNCLASSIFIED"
+    message = str(exc)
+    match = re.fullmatch(r"fleet_private_source_(stream|attest)_http_(401|403|404|413|429|500|502|503|504):[\s\S]*", message)
+    if match:
+        return "SOURCE_VAULT_" + match.group(1).upper() + "_HTTP_" + match.group(2)
+    classified = {
+        "github_oidc_environment_missing": "SOURCE_VAULT_OIDC_ENV",
+        "github_oidc_token_invalid": "SOURCE_VAULT_OIDC_TOKEN",
+        "fleet_private_source_sha_header_rejected": "SOURCE_VAULT_IDENTITY",
+        "fleet_private_source_stream_id_rejected": "SOURCE_VAULT_STREAM_ID",
+        "fleet_private_source_transport_rejected": "SOURCE_VAULT_TRANSPORT",
+        "fleet_private_source_token_boundary_rejected": "SOURCE_VAULT_CREDENTIAL_BOUNDARY",
+        "fleet_private_source_expected_size_rejected": "SOURCE_VAULT_SIZE",
+        "fleet_private_source_archive_size_rejected": "SOURCE_VAULT_SIZE",
+        "fleet_private_source_archive_empty": "SOURCE_VAULT_EMPTY",
+        "fleet_private_source_archive_size_mismatch": "SOURCE_VAULT_SIZE",
+        "fleet_private_source_attestation_rejected": "SOURCE_VAULT_ATTESTATION",
+        "source_archive_runtime_root_incomplete": "SOURCE_VAULT_RUNTIME_ROOT",
+        "source_archive_expansion_rejected": "SOURCE_VAULT_EXPANSION_BOUND",
+        "source_archive_path_rejected": "SOURCE_VAULT_ARCHIVE_PATH",
+        "source_archive_special_member_rejected": "SOURCE_VAULT_ARCHIVE_TYPE",
+        "source_archive_single_root_required": "SOURCE_VAULT_ARCHIVE_ROOT",
+        "source_archive_escape_rejected": "SOURCE_VAULT_ARCHIVE_PATH",
+        "source_archive_member_type_rejected": "SOURCE_VAULT_ARCHIVE_TYPE",
+        "source_archive_member_unreadable": "SOURCE_VAULT_ARCHIVE_READ",
+    }
+    return classified.get(message, "SOURCE_VAULT_MATERIALIZATION_UNCLASSIFIED")
 
 def publish() -> int:
     if os.environ.get("GITHUB_EVENT_NAME") != "push":
@@ -145,11 +188,12 @@ def publish() -> int:
     with tempfile.TemporaryDirectory(prefix="mm-opaque-ghcr-", dir=os.environ.get("RUNNER_TEMP") or "/tmp") as td:
         scratch = Path(td)
         os.chmod(scratch, 0o700)
-        src = private_candidate(run_id)
+        candidate = private_candidate(run_id)
+        src = candidate["source_sha"] if type(candidate) is dict else candidate
         # This is the only source identity: fetched inside the protected job,
         # never in public Git history, workflow inputs, stdout or receipts.
         try:
-            with contextlib.redirect_stdout(open(os.devnull, "w", encoding="utf-8")):
+            with open(os.devnull, "w", encoding="utf-8") as sink, contextlib.redirect_stdout(sink):
                 attested = materialize(
                     source_sha=src, run_id=run_id,
                     destination=scratch / "source",
@@ -157,8 +201,8 @@ def publish() -> int:
                     output=scratch / "source-attestation.json",
                     authority_base=FLEET,
                 )
-        except Exception:
-            raise Held("SOURCE_VAULT_MATERIALIZATION")
+        except Exception as exc:
+            raise Held(classify_materialization_error(exc)) from None
         if (attested.get("ok") is not True
                 or attested.get("private_source_attestation_verified") is not True
                 or attested.get("source_sha") != src
@@ -167,6 +211,25 @@ def publish() -> int:
             raise Held("SOURCE_ATTESTATION")
 
         root = Path(attested["source_root"]).resolve()
+        if type(candidate) is dict:
+            if not root.is_dir():
+                raise Held("GATEWAY_ATTESTED_SOURCE_ROOT")
+            from scripts.gateway_opaque_producer import GatewayHeld, publish_gateway_overlay
+            try:
+                result=publish_gateway_overlay(root,scratch,candidate,pat)
+            except GatewayHeld as exc:
+                raise Held(str(exc)) from None
+            except Exception:
+                raise Held("GATEWAY_OPAQUE_PRODUCER_INTERNAL") from None
+            if (result.get("status")!="PRIVATE_GATEWAY_EXACT_MANIFEST_VERIFIED" or
+                    result.get("runtime_authority") is not False or result.get("broker_mutation") is not False):
+                raise Held("GATEWAY_PRIVATE_RESULT_SHAPE")
+            print("PI_GHCR_PRIVATE_IMAGE_PUBLISHED=PASS",flush=True)
+            print("PI_GHCR_PRIVATE_DIGEST_READBACK=PASS",flush=True)
+            print("PI_GHCR_PUBLISHER_CREDENTIAL_REUSED=YES",flush=True)
+            print("PI_GHCR_PUBLIC_PRIVATE_SHA_OR_DIGEST=NONE",flush=True)
+            print("PI_GHCR_BROKER_OR_PI_MUTATIONS=NONE",flush=True)
+            return 0
         if not root.is_dir() or not (root / "deploy/pi-bot/Dockerfile").is_file():
             raise Held("SOURCE_DOCKERFILE")
         if not (root / "deploy/pi-bot/Dockerfile.dockerignore").is_file():
