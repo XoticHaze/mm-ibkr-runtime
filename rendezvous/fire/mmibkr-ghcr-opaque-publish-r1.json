@@ -4,6 +4,6 @@
   "source_selector": "private_owned_current_candidate",
   "candidate_sha_included": false,
   "broker_or_pi_runtime_mutation_authorized": false,
-  "retry_sequence": 14,
-  "retry_reason": "isolate_native_container_start_from_test_after_verified_build"
+  "retry_sequence": 15,
+  "retry_reason": "fix_observed_private_mount_permission_with_unprivileged_source_owner"
 }
