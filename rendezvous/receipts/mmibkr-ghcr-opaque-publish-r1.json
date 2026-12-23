@@ -3,8 +3,8 @@
   "pi_bot_replaced": false,
   "private_image_digest_emitted": false,
   "private_source_id_emitted": false,
-  "result": "not_published",
+  "result": "published_private_image",
   "schema": "mmibkr.ghcr_existing_opaque_publisher_receipt.v1",
   "workflow": "mmibkr-ghcr-opaque-publish-r1.yml",
-  "workflow_run_id": "51316473785"
+  "workflow_run_id": "51317053688"
 }
