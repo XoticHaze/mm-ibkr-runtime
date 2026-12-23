@@ -155,6 +155,26 @@ class OpaquePublisherSourceTests(unittest.TestCase):
             with self.assertRaises(app.Held) as e:app.fixed_run(["fixture"],stage="NATIVE_SUITE_03")
             self.assertEqual(e.exception.stage,"NATIVE_SUITE_03_TIMEOUT")
 
+    def test_native_private_source_owner_matches_unprivileged_container_identity(self):
+        import stat
+        from types import SimpleNamespace
+        root=unittest.mock.Mock(spec=Path)
+        root.is_symlink.return_value=False
+        root.stat.return_value=SimpleNamespace(st_uid=1001,st_gid=1001,st_mode=stat.S_IFDIR|0o700)
+        with patch.object(app.os,"getuid",return_value=1001),patch.object(app.os,"getgid",return_value=1001):
+            self.assertEqual(app.native_runner_identity(root),"1001:1001")
+        for uid,gid in ((0,0),(1002,1001),(1001,1002)):
+            with self.subTest(uid=uid,gid=gid),patch.object(app.os,"getuid",return_value=uid),patch.object(app.os,"getgid",return_value=gid):
+                with self.assertRaises(app.Held) as e:app.native_runner_identity(root)
+                self.assertEqual(e.exception.stage,"NATIVE_SOURCE_ACCESS_IDENTITY")
+        root.stat.return_value.st_mode=stat.S_IFDIR|0o777
+        with patch.object(app.os,"getuid",return_value=1001),patch.object(app.os,"getgid",return_value=1001):
+            with self.assertRaises(app.Held):app.native_runner_identity(root)
+        source=(Path(__file__).resolve().parents[1]/"scripts/mmibkr_ghcr_opaque_publish_v1.py").read_text()
+        self.assertIn('"--user", native_runner_identity(root), "--env", "HOME=/tmp"',source)
+        self.assertIn('"--cap-drop", "ALL"',source)
+        self.assertIn('",dst=/app,readonly"',source)
+
 
 if __name__ == "__main__":
     unittest.main()

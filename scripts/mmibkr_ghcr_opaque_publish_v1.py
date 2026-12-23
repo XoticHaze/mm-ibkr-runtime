@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,25 @@ def classify_materialization_error(exc: Exception) -> str:
     }
     return classified.get(message, "SOURCE_VAULT_MATERIALIZATION_UNCLASSIFIED")
 
+def native_runner_identity(root: Path):
+    """The private archive is runner-owned under umask 077.
+    
+    Running UID 0 with ALL capabilities dropped cannot traverse the runner's
+    private 0700 directories. Use the same non-root UID/GID that owns the
+    already verified source, without widening filesystem permissions.
+    """
+    uid,gid=os.getuid(),os.getgid()
+    try:
+        st=root.stat()
+    except OSError:
+        raise Held("NATIVE_SOURCE_ACCESS_IDENTITY") from None
+    if (uid<=0 or gid<=0 or root.is_symlink() or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid!=uid or st.st_gid!=gid
+            or st.st_mode & 0o500 != 0o500 or st.st_mode & 0o022):
+        raise Held("NATIVE_SOURCE_ACCESS_IDENTITY")
+    return f"{uid}:{gid}"
+
+
 def publish() -> int:
     if os.environ.get("GITHUB_EVENT_NAME") != "push":
         raise Held("TRIGGER_NOT_PUSH")
@@ -307,6 +327,7 @@ def publish() -> int:
             "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
             "--cpus", "0.75", "--memory", "768m", "--pids-limit", "96",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--user", native_runner_identity(root), "--env", "HOME=/tmp",
             "--mount", "type=bind,src=" + str(root) + ",dst=/app,readonly",
             "--workdir", "/app", "--entrypoint", "python", local_tag,
         ]
