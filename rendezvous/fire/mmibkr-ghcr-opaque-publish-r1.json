@@ -4,6 +4,6 @@
   "source_selector": "private_owned_current_candidate",
   "candidate_sha_included": false,
   "broker_or_pi_runtime_mutation_authorized": false,
-  "retry_sequence": 13,
-  "retry_reason": "fixed_stage_classification_after_actual_prepublication_hold"
+  "retry_sequence": 14,
+  "retry_reason": "isolate_native_container_start_from_test_after_verified_build"
 }
