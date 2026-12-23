@@ -137,6 +137,11 @@ class OpaquePublisherSourceTests(unittest.TestCase):
             ("IMAGE_BUILD","unclassified output",1,"IMAGE_BUILD_OTHER"),
             ("NATIVE_SUITE_02","some private test output",82,"NATIVE_SUITE_02_TEST_FAILURE"),
             ("NATIVE_SUITE_04","private import output",80,"NATIVE_SUITE_04_FILE_MISSING"),
+            ("NATIVE_SUITE_01","invalid mount config",125,"NATIVE_SUITE_01_CONTAINER_MOUNT_HELD"),
+            ("NATIVE_SUITE_01","ImportError",1,"NATIVE_SUITE_01_PYTHON_IMPORT_HELD"),
+            ("NATIVE_SUITE_01","generic",7,"NATIVE_SUITE_01_COMMAND_EXIT_7"),
+            ("NATIVE_RUNTIME_CANARY","cgroup memory limit",125,"NATIVE_RUNTIME_CANARY_CONTAINER_RESOURCE_HELD"),
+            ("NATIVE_RUNTIME_CANARY","no required test package",80,"NATIVE_RUNTIME_CANARY_FILE_MISSING"),
             ("IMAGE_INSPECT_LOCAL","private inspect output",1,"IMAGE_INSPECT_LOCAL_HELD"),
             ("REGISTRY_DIGEST_INSPECT","private digest output",1,"REGISTRY_DIGEST_INSPECT_HELD"),
         )

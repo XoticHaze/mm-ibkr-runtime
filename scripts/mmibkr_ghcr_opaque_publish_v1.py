@@ -80,7 +80,28 @@ def _fixed_command_failure(stage, stdout, stderr, returncode):
         if "pull access denied" in detail or "failed to authorize" in detail:
             return "IMAGE_BUILD_PARENT_ACCESS"
         return "IMAGE_BUILD_OTHER"
-    if re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage):
+    if re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) or stage == "NATIVE_RUNTIME_CANARY":
+        detail=(str(stdout or "")+"\n"+str(stderr or "")).lower()
+        if returncode == 125:
+            if any(x in detail for x in ("invalid mount config","bind source path does not exist","mount source path","error mounting")):
+                return stage+"_CONTAINER_MOUNT_HELD"
+            if any(x in detail for x in ("cgroup","memory limit","cpu quota","cpus","resource limit")):
+                return stage+"_CONTAINER_RESOURCE_HELD"
+            if "permission denied" in detail or "operation not permitted" in detail:
+                return stage+"_CONTAINER_PERMISSION_HELD"
+            return stage+"_DOCKER_RUN_REFUSED_125"
+        if returncode in (126,127):
+            return stage+"_ENTRYPOINT_HELD_"+str(returncode)
+        if returncode == 137:
+            return stage+"_PROCESS_KILLED_137"
+        if returncode == 1:
+            if "start directory is not importable" in detail:
+                return stage+"_TEST_DISCOVERY_DIRECTORY_HELD"
+            if "modulenotfounderror" in detail or "importerror" in detail:
+                return stage+"_PYTHON_IMPORT_HELD"
+            if "permissionerror" in detail:
+                return stage+"_PYTHON_PERMISSION_HELD"
+            return stage+"_PYTHON_EXIT_1"
         if returncode == 79:
             return stage+"_SUITE_NOT_ADMITTED"
         if returncode == 80:
@@ -89,7 +110,7 @@ def _fixed_command_failure(stage, stdout, stderr, returncode):
             return stage+"_ZERO_TESTS"
         if returncode == 82:
             return stage+"_TEST_FAILURE"
-        return stage+"_COMMAND_HELD"
+        return stage+"_COMMAND_EXIT_"+str(returncode) if type(returncode) is int and 0<returncode<=255 else stage+"_COMMAND_HELD"
     if stage in {"IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"}:
         return stage+"_HELD"
     return "NATIVE_OR_REGISTRY_COMMAND"
@@ -101,7 +122,7 @@ def fixed_run(argv: list[str], *, stdin: str | None = None, timeout: int = 120,
         p = subprocess.run(argv, text=True, input=stdin,
                            capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        label=stage if stage in {"IMAGE_BUILD","IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"} or re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) else "HOST_EXECUTION"
+        label=stage if stage in {"IMAGE_BUILD","IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"} or re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) or stage=="NATIVE_RUNTIME_CANARY" else "HOST_EXECUTION"
         raise Held(label+"_TIMEOUT") from None
     except OSError:
         raise Held("HOST_EXECUTION") from None
@@ -281,17 +302,26 @@ def publish() -> int:
         if observed.strip() != "arm64 " + src:
             raise Held("IMAGE_IDENTITY")
 
+        native_prefix = [
+            "docker", "run", "--rm", "--pull", "never", "--network", "none",
+            "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+            "--cpus", "0.75", "--memory", "768m", "--pids-limit", "96",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--mount", "type=bind,src=" + str(root) + ",dst=/app,readonly",
+            "--workdir", "/app", "--entrypoint", "python", local_tag,
+        ]
+        # Distinguish the runner's container/entrypoint/mount from a suite
+        # failure. No broker module, package secret or network is accessed.
+        canary = fixed_run(native_prefix + ["-c",
+            "import pathlib,sys,unittest; root=pathlib.Path('/app/tests'); sys.exit(80) if not (root/'__init__.py').is_file() else None; print('NATIVE_RUNTIME_READY=PASS')"
+            ],timeout=30,stage="NATIVE_RUNTIME_CANARY")
+        if "NATIVE_RUNTIME_READY=PASS" not in canary:
+            raise Held("NATIVE_RUNTIME_CANARY_OUTPUT_HELD")
+        print("PI_GHCR_NATIVE_RUNTIME_READY=PASS",flush=True)
         tests_run = 0
         for index,suite in enumerate(NATIVE,1):
-            out = fixed_run([
-                "docker", "run", "--rm", "--pull", "never", "--network", "none",
-                "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
-                "--cpus", "0.75", "--memory", "768m", "--pids-limit", "96",
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                "--mount", "type=bind,src=" + str(root) + ",dst=/app,readonly",
-                "--workdir", "/app", "--entrypoint", "python", local_tag,
-                "-c", NATIVE_RUNNER, suite, json.dumps(list(NATIVE)),
-            ], timeout=110, stage=f"NATIVE_SUITE_{index:02d}")
+            out = fixed_run(native_prefix + ["-c",NATIVE_RUNNER,suite,json.dumps(list(NATIVE))],
+                timeout=110,stage=f"NATIVE_SUITE_{index:02d}")
             found = re.search(r"CCPI_COUNT=(\d+)", out)
             if not found or int(found.group(1)) < 1:
                 raise Held("NATIVE_ZERO_TESTS")
