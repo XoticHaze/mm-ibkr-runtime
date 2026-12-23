@@ -67,14 +67,46 @@ class Held(Exception):
         super().__init__(stage)
 
 
-def fixed_run(argv: list[str], *, stdin: str | None = None, timeout: int = 120):
+def _fixed_command_failure(stage, stdout, stderr, returncode):
+    """Fixed classification only; never return subprocess output or arguments."""
+    if stage == "IMAGE_BUILD":
+        detail = (str(stdout or "") + "\n" + str(stderr or "")).lower()
+        if "no matching distribution found" in detail or "could not find a version that satisfies" in detail:
+            return "IMAGE_BUILD_WHEEL_UNAVAILABLE"
+        if "no space left on device" in detail or "disk quota exceeded" in detail:
+            return "IMAGE_BUILD_STORAGE"
+        if any(x in detail for x in ("temporary failure in name resolution", "could not resolve host", "network is unreachable", "connection timed out", "tls handshake timeout")):
+            return "IMAGE_BUILD_NETWORK"
+        if "pull access denied" in detail or "failed to authorize" in detail:
+            return "IMAGE_BUILD_PARENT_ACCESS"
+        return "IMAGE_BUILD_OTHER"
+    if re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage):
+        if returncode == 79:
+            return stage+"_SUITE_NOT_ADMITTED"
+        if returncode == 80:
+            return stage+"_FILE_MISSING"
+        if returncode == 81:
+            return stage+"_ZERO_TESTS"
+        if returncode == 82:
+            return stage+"_TEST_FAILURE"
+        return stage+"_COMMAND_HELD"
+    if stage in {"IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"}:
+        return stage+"_HELD"
+    return "NATIVE_OR_REGISTRY_COMMAND"
+
+
+def fixed_run(argv: list[str], *, stdin: str | None = None, timeout: int = 120,
+              stage: str = "NATIVE_OR_REGISTRY_COMMAND"):
     try:
         p = subprocess.run(argv, text=True, input=stdin,
                            capture_output=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        raise Held("HOST_EXECUTION")
+    except subprocess.TimeoutExpired:
+        label=stage if stage in {"IMAGE_BUILD","IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"} or re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) else "HOST_EXECUTION"
+        raise Held(label+"_TIMEOUT") from None
+    except OSError:
+        raise Held("HOST_EXECUTION") from None
     if p.returncode:
-        raise Held("NATIVE_OR_REGISTRY_COMMAND")
+        raise Held(_fixed_command_failure(stage,p.stdout,p.stderr,p.returncode))
     return p.stdout
 
 
@@ -235,20 +267,22 @@ def publish() -> int:
         if not (root / "deploy/pi-bot/Dockerfile.dockerignore").is_file():
             raise Held("SOURCE_CONTEXT_GUARD")
 
+        print("PI_GHCR_PRIVATE_SOURCE_ATTESTATION=PASS", flush=True)
         local_tag = "mmibkr-private-pi-opaque:" + run_id
         fixed_run([
             "docker", "build", "--platform", "linux/arm64",
             "--build-arg", "MMIBKR_SELECTED_SOURCE_SHA=" + src,
             "--file", str(root / "deploy/pi-bot/Dockerfile"),
             "--tag", local_tag, str(root),
-        ], timeout=1600)
+        ], timeout=1600, stage="IMAGE_BUILD")
+        print("PI_GHCR_LOCAL_ARM64_BUILD=PASS", flush=True)
         observed = fixed_run(["docker", "image", "inspect", local_tag,
-            "--format", '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'])
+            "--format", '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'],stage="IMAGE_INSPECT_LOCAL")
         if observed.strip() != "arm64 " + src:
             raise Held("IMAGE_IDENTITY")
 
         tests_run = 0
-        for suite in NATIVE:
+        for index,suite in enumerate(NATIVE,1):
             out = fixed_run([
                 "docker", "run", "--rm", "--pull", "never", "--network", "none",
                 "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
@@ -257,7 +291,7 @@ def publish() -> int:
                 "--mount", "type=bind,src=" + str(root) + ",dst=/app,readonly",
                 "--workdir", "/app", "--entrypoint", "python", local_tag,
                 "-c", NATIVE_RUNNER, suite, json.dumps(list(NATIVE)),
-            ], timeout=110)
+            ], timeout=110, stage=f"NATIVE_SUITE_{index:02d}")
             found = re.search(r"CCPI_COUNT=(\d+)", out)
             if not found or int(found.group(1)) < 1:
                 raise Held("NATIVE_ZERO_TESTS")
@@ -280,7 +314,7 @@ def publish() -> int:
             if p.returncode:
                 raise Held("GHCR_AUTHENTICATION")
             target = REGISTRY + ":pi-" + src[:12]
-            fixed_run(["docker", "tag", local_tag, target], timeout=20)
+            fixed_run(["docker", "tag", local_tag, target], timeout=20,stage="IMAGE_TAG")
             result = subprocess.run(["docker", "push", target], capture_output=True,
                                     text=True, env=env, timeout=900)
             if result.returncode:
@@ -295,7 +329,7 @@ def publish() -> int:
             subprocess.run(["docker", "pull", immutable], env=env, text=True,
                            capture_output=True, timeout=600, check=True)
             actual = fixed_run(["docker", "image", "inspect", immutable,
-                "--format", '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'])
+                "--format", '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'],stage="REGISTRY_DIGEST_INSPECT")
             if actual.strip() != "arm64 " + src:
                 raise Held("GHCR_DIGEST_IDENTITY")
             existing_private_package(pat)

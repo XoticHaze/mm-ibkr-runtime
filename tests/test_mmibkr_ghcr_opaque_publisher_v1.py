@@ -126,6 +126,30 @@ class OpaquePublisherSourceTests(unittest.TestCase):
             source + Path(__file__).read_text(encoding="utf-8"),
         ))
 
+    def test_fixed_stage_failure_categories_never_emit_private_output(self):
+        import subprocess
+        from types import SimpleNamespace
+        private_payload="secret-fixture source identity and token"
+        cases=(
+            ("IMAGE_BUILD","no matching distribution found",1,"IMAGE_BUILD_WHEEL_UNAVAILABLE"),
+            ("IMAGE_BUILD","no space left on device",1,"IMAGE_BUILD_STORAGE"),
+            ("IMAGE_BUILD","temporary failure in name resolution",1,"IMAGE_BUILD_NETWORK"),
+            ("IMAGE_BUILD","unclassified output",1,"IMAGE_BUILD_OTHER"),
+            ("NATIVE_SUITE_02","some private test output",82,"NATIVE_SUITE_02_TEST_FAILURE"),
+            ("NATIVE_SUITE_04","private import output",80,"NATIVE_SUITE_04_FILE_MISSING"),
+            ("IMAGE_INSPECT_LOCAL","private inspect output",1,"IMAGE_INSPECT_LOCAL_HELD"),
+            ("REGISTRY_DIGEST_INSPECT","private digest output",1,"REGISTRY_DIGEST_INSPECT_HELD"),
+        )
+        for stage,marker,rc,expected in cases:
+            with self.subTest(stage=stage),patch.object(app.subprocess,"run",
+                return_value=SimpleNamespace(returncode=rc,stdout=marker+private_payload,stderr=private_payload)):
+                with self.assertRaises(app.Held) as e:app.fixed_run(["fixture"],stage=stage)
+                self.assertEqual(e.exception.stage,expected)
+                self.assertNotIn(private_payload,str(e.exception))
+        with patch.object(app.subprocess,"run",side_effect=subprocess.TimeoutExpired(["fixture"],1)):
+            with self.assertRaises(app.Held) as e:app.fixed_run(["fixture"],stage="NATIVE_SUITE_03")
+            self.assertEqual(e.exception.stage,"NATIVE_SUITE_03_TIMEOUT")
+
 
 if __name__ == "__main__":
     unittest.main()
