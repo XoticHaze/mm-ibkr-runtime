@@ -1,11 +1,11 @@
 {
   "schema": "mmibkr.source_vault_bootstrap_request.v1",
-  "source_sha": "9986d3ceaf441aeac58cfacf2a476a9978b5f88c",
-  "requested_by": "ManualWorker-MW-20261114024222319",
-  "purpose": "Publish selected V4 live-account financial integration as exact encrypted private source through admitted Fleet; no broker/live authority",
+  "source_sha": "ae52c18a1bb4a0c5b36bbf2cd20c527402558cd7",
+  "requested_by": "dot-mmibkr-v4-review-20261224",
+  "purpose": "Exact source-only native strict UI verification through existing encrypted Fleet route; no deploy, broker or live authority",
   "live_execution_allowed": false,
-  "attempt": 281,
-  "reason": "operator_console_financial_v4_selected_source_vault_approved_rollout",
+  "attempt": 282,
+  "reason": "selected_v4_composite_native_build_review",
   "runtime_authority_changed": false,
   "compute_requirements": {
     "trust_mode": "public_encrypted"
