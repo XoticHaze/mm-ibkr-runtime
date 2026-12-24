@@ -1,11 +1,11 @@
 {
   "schema": "mmibkr.source_vault_bootstrap_request.v1",
-  "source_sha": "ae52c18a1bb4a0c5b36bbf2cd20c527402558cd7",
+  "source_sha": "3fb1b2ca991c4e6beb069cb122efc8a9598953ae",
   "requested_by": "dot-mmibkr-v4-review-20261224",
   "purpose": "Exact source-only native strict UI verification through existing encrypted Fleet route; no deploy, broker or live authority",
   "live_execution_allowed": false,
-  "attempt": 282,
-  "reason": "selected_v4_composite_native_build_review",
+  "attempt": 283,
+  "reason": "selected_v4_composite_native_review_historical_fixture_clock_repair",
   "runtime_authority_changed": false,
   "compute_requirements": {
     "trust_mode": "public_encrypted"
