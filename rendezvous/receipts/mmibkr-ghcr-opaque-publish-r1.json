@@ -6,5 +6,5 @@
   "result": "published_private_image",
   "schema": "mmibkr.ghcr_existing_opaque_publisher_receipt.v1",
   "workflow": "mmibkr-ghcr-opaque-publish-r1.yml",
-  "workflow_run_id": "51569657881"
+  "workflow_run_id": "51706635162"
 }
