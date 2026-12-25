@@ -4,6 +4,6 @@
   "source_selector": "private_owned_current_candidate",
   "candidate_sha_included": false,
   "broker_or_pi_runtime_mutation_authorized": false,
-  "retry_sequence": 16,
+  "retry_sequence": 17,
   "retry_reason": "next_exact_owner_reviewed_private_image"
 }
