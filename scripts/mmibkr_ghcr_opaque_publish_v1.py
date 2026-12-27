@@ -73,6 +73,12 @@ class Held(Exception):
 
 def _fixed_command_failure(stage, stdout, stderr, returncode):
     """Fixed classification only; never return subprocess output or arguments."""
+    if stage == "DELTA_OVERLAY_SMOKE":
+        if returncode == 73 and "DELTA_OVERLAY_MODULE_NOT_FOUND" in str(stderr or ""):
+            return "DELTA_OVERLAY_SMOKE_MODULE_NOT_FOUND"
+        if returncode == 74 and "DELTA_OVERLAY_IMPORT_ERROR" in str(stderr or ""):
+            return "DELTA_OVERLAY_SMOKE_IMPORT_ERROR"
+        return "DELTA_OVERLAY_SMOKE_COMMAND_HELD"
     if stage == "IMAGE_BUILD":
         detail = (str(stdout or "") + "\n" + str(stderr or "")).lower()
         if "no matching distribution found" in detail or "could not find a version that satisfies" in detail:
@@ -126,7 +132,7 @@ def fixed_run(argv: list[str], *, stdin: str | None = None, timeout: int = 120,
         p = subprocess.run(argv, text=True, input=stdin,
                            capture_output=True, timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
-        label=stage if stage in {"IMAGE_BUILD","IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"} or re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) or stage=="NATIVE_RUNTIME_CANARY" else "HOST_EXECUTION"
+        label=stage if stage in {"IMAGE_BUILD","IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT","DELTA_OVERLAY_SMOKE"} or re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) or stage=="NATIVE_RUNTIME_CANARY" else "HOST_EXECUTION"
         raise Held(label+"_TIMEOUT") from None
     except OSError:
         raise Held("HOST_EXECUTION") from None
@@ -388,12 +394,14 @@ def delta_file_check(image, expected, env):
 def delta_overlay_smoke(parent, context, smoke, env):
     # Existing isolated native job, but use the OLD immutable image before
     # building anything. Mount only reviewed replacement files, no Pi data.
+    # Preserve the verified parent's configured user. Its private application
+    # package directories are root-owned 0700; forcing nobody blocks imports.
     args = ["docker", "run", "--rm", "--pull", "never", "--network", "none",
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
         "--tmpfs", "/app/data:rw,nosuid,nodev,size=32m,mode=1777",
         "--tmpfs", "/app/logs:rw,nosuid,nodev,size=16m,mode=1777",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", "65534:65534", "--memory", "768m", "--pids-limit", "96",
+        "--memory", "768m", "--pids-limit", "96",
         "--cpus", "0.75", "--env", "HOME=/tmp", "--env", "MMIBKR_PI_BOT_OWNER_MODE=1"]
     for key in ("ENABLE_LIVE_TRADING", "MM_ENABLE_LIVE_TRADING", "BACKTEST_MODE",
                 "MM_BACKTEST_MODE", "BOT_SELECTED_RUNTIME_LIVE_STOCK_CANARY_V1_ENABLED",
@@ -403,9 +411,19 @@ def delta_overlay_smoke(parent, context, smoke, env):
     for path in DELTA_FILES:
         args += ["--mount", "type=bind,src=" + str(context / "payload" / path)
                  + ",dst=/app/" + path + ",readonly"]
+    # Only fixed exception classes leave the private process. Never reveal
+    # source paths, module names, tracebacks or exception contents.
+    wrapped = ("import sys\ntry:\n    exec(compile(" + repr(smoke)
+               + ", '<private-overlay-smoke>', 'exec'))\n"
+               "except ModuleNotFoundError:\n"
+               "    print('DELTA_OVERLAY_MODULE_NOT_FOUND', file=sys.stderr)\n"
+               "    raise SystemExit(73)\n"
+               "except ImportError:\n"
+               "    print('DELTA_OVERLAY_IMPORT_ERROR', file=sys.stderr)\n"
+               "    raise SystemExit(74)\n")
     output = fixed_run(args + ["--workdir", "/app", "--entrypoint", "python",
-                       parent, "-I", "-B", "-c", smoke], env=env, timeout=90,
-                       stage="NATIVE_RUNTIME_CANARY")
+                       parent, "-I", "-B", "-c", wrapped], env=env, timeout=90,
+                       stage="DELTA_OVERLAY_SMOKE")
     if "OLD_PARENT_W96_OVERLAY=PASS" not in output.splitlines():
         raise Held("DELTA_OVERLAY_SMOKE")
     print("PI_GHCR_OLD_PARENT_OVERLAY_SMOKE=PASS", flush=True)
@@ -429,6 +447,7 @@ def delta_build(delta, scratch, pat, src, local_tag):
         config = old.get("Config") or {}
         labels = config.get("Labels") or {}
         if (parent not in (old.get("RepoDigests") or [])
+                or config.get("User") != ""
                 or labels.get("org.opencontainers.image.revision") != d["parent_source_sha"]
                 or labels.get("commandcenter.role") != "pi-canonical-mmibkr-bot-only"
                 or config.get("Entrypoint") != ["python", "-m", "scripts.operator.ibkr_pi_canonical_bootstrap_v1"]):
