@@ -891,11 +891,29 @@ jobs:
             cd "$source_root"
             private_cmd python - <<'PY'
           import json
+          import os
           import stat
+          from datetime import date, datetime, timedelta, timezone
           import subprocess
           import sys
           import tempfile
           from pathlib import Path
+
+          def synthetic_ui_contract(today):
+              # Only an isolated strict_ui CLI test fixture, never a broker-
+              # reconciled contract. Choose a coherent dated quarter at least
+              # 35 days ahead of this UTC test run; deterministic for that day.
+              for year in (today.year, today.year + 1):
+                  for month, code in ((3, "H"), (6, "M"), (9, "U"), (12, "Z")):
+                      first = date(year, month, 1)
+                      expiry = first + timedelta(days=(4 - first.weekday()) % 7 + 14)
+                      if expiry >= today + timedelta(days=35):
+                          return {
+                              "localSymbol": f"MNQ{code}{year % 10}",
+                              "lastTradeDateOrContractMonth": expiry.strftime("%Y%m%d"),
+                              "conId": 123456789,
+                          }
+              raise AssertionError("strict_ui_synthetic_contract_fixture_unavailable")
 
           root = Path.cwd()
           with tempfile.TemporaryDirectory(prefix="mmibkr-live-config-cli-smoke-") as td:
@@ -906,6 +924,14 @@ jobs:
               assert {r["symbol"] for r in selected} == {"AMAT", "APH", "MNQ"}
               for row in selected:
                   row["execution_policy"]["live_submit_enabled"] = True
+              # Only strict_ui validates a synthetic CLI contract rather than
+              # the moving real execution date. P0 owner smoke is unchanged.
+              ui_contract = None
+              if os.environ["REQUEST_VALIDATION_PROFILE"] == "strict_ui":
+                  today = datetime.now(timezone.utc).date()
+                  ui_contract = synthetic_ui_contract(today)
+                  mnq = next(row for row in selected if row["symbol"] == "MNQ")
+                  mnq["execution_contract"].update(ui_contract)
               (work / "config/selected_runtime_universe_14tu.json").write_text(
                   json.dumps(universe), encoding="utf-8"
               )
@@ -939,6 +965,34 @@ jobs:
                   assert cfg["SELECTED_STRATEGY_SETS"][symbol]["live_submit_enabled"] is True
               assert stat.S_IMODE(private_config.stat().st_mode) == 0o600
               assert "config" not in receipt
+              if ui_contract is not None:
+                  output_contract = cfg["SELECTED_STRATEGY_SETS"]["MNQ"]["execution_contract"]
+                  assert all(output_contract.get(k) == v for k, v in ui_contract.items())
+                  # The SAME unmodified CLI must refuse an expired isolated
+                  # contract. No config/receipt may be emitted by that failure.
+                  mnq["execution_contract"]["lastTradeDateOrContractMonth"] = (
+                      today - timedelta(days=2)
+                  ).strftime("%Y%m%d")
+                  (work / "config/selected_runtime_universe_14tu.json").write_text(
+                      json.dumps(universe), encoding="utf-8"
+                  )
+                  expired_config = work / "expired_runtime_config.json"
+                  expired_receipt = work / "expired_config_receipt.json"
+                  expired = subprocess.run(
+                      [
+                          sys.executable, "-m",
+                          "scripts.operator.selected_runtime_legacy_compat_config_v1",
+                          "--repo-root", str(work),
+                          "--approved-live-selected-owner",
+                          "--runtime-config-output", str(expired_config),
+                          "--output", str(expired_receipt),
+                      ],
+                      cwd=root, check=False, capture_output=True, text=True,
+                  )
+                  assert expired.returncode != 0
+                  assert "live_compat_mnq_dated_risk_contract_mismatch" in expired.stderr
+                  assert not expired_config.exists() and not expired_receipt.exists()
+                  print("MMIBKR_STRICT_UI_SYNTHETIC_CLI_EXPIRY_GUARD=PASS")
           print("MMIBKR_LIVE_EXISTING_CONFIG_MODULE_CLI_SMOKE=PASS")
           PY
           )
