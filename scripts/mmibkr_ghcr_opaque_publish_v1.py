@@ -9,6 +9,8 @@ No orders, Gateway access, root approval, or running Pi mutation.
 from __future__ import annotations
 
 import contextlib
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+from urllib.parse import urlencode
 from urllib.error import HTTPError
 
 # Script invocation sets sys.path[0] to /repo/scripts, not /repo.
@@ -118,10 +121,10 @@ def _fixed_command_failure(stage, stdout, stderr, returncode):
 
 
 def fixed_run(argv: list[str], *, stdin: str | None = None, timeout: int = 120,
-              stage: str = "NATIVE_OR_REGISTRY_COMMAND"):
+              stage: str = "NATIVE_OR_REGISTRY_COMMAND", env=None):
     try:
         p = subprocess.run(argv, text=True, input=stdin,
-                           capture_output=True, timeout=timeout, check=False)
+                           capture_output=True, timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
         label=stage if stage in {"IMAGE_BUILD","IMAGE_INSPECT_LOCAL","IMAGE_TAG","REGISTRY_DIGEST_INSPECT"} or re.fullmatch(r"NATIVE_SUITE_0[1-6]",stage) or stage=="NATIVE_RUNTIME_CANARY" else "HOST_EXECUTION"
         raise Held(label+"_TIMEOUT") from None
@@ -247,6 +250,182 @@ def native_runner_identity(root: Path):
     return f"{uid}:{gid}"
 
 
+# The optional descriptor exists only in owner-approved private source.
+# No private refs or file hashes are emitted in public logs.
+DELTA_FILES = ("main.py", "strategies/features/crw_pine.py",
+               "strategies/python/crw_score_multi_mode.py", "strategy.py")
+DELTA_MANIFEST = "deploy/pi-bot/delta-manifest.json"
+
+def delta_bytes(root, path, limit):
+    p = root / path
+    if p.is_symlink() or not p.resolve().is_relative_to(root.resolve()):
+        raise Held("DELTA_SOURCE_PATH")
+    with p.open("rb") as f:
+        st = os.fstat(f.fileno())
+        data = f.read(limit + 1)
+    if not stat.S_ISREG(st.st_mode) or not 0 < len(data) == st.st_size <= limit:
+        raise Held("DELTA_SOURCE_BOUND")
+    return data
+
+def delta_gitblob(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data,
+                        usedforsecurity=False).hexdigest()
+
+def delta_prepare(root, scratch, src):
+    p = root / DELTA_MANIFEST
+    if not p.exists() and not p.is_symlink():
+        return None
+    d = json.loads(delta_bytes(root, DELTA_MANIFEST, 16384))
+    if (type(d) is not dict or set(d) != {"schema", "parent_source_sha",
+            "w96_source_sha", "parent_image", "files", "parent_dockerfile"}
+            or d["schema"] != "mmibkr.pi_bot_thin_delta.v1"
+            or not all(SHA.fullmatch(str(d[k])) for k in
+                       ("parent_source_sha", "w96_source_sha", "parent_dockerfile"))
+            or len({src, d["parent_source_sha"], d["w96_source_sha"]}) != 3
+            or not isinstance(d["parent_image"], str)
+            or not d["parent_image"].startswith(REGISTRY + "@")
+            or not DIGEST.fullmatch(d["parent_image"].split("@", 1)[1])
+            or type(d["files"]) is not list or len(d["files"]) != len(DELTA_FILES)):
+        raise Held("DELTA_DESCRIPTOR")
+    context = scratch / "delta-context"
+    context.mkdir(mode=0o700)
+    template = ("FROM " + d["parent_image"] + "\nCOPY payload/ /app/\n"
+                "ARG MMIBKR_SELECTED_SOURCE_SHA\n"
+                'LABEL org.opencontainers.image.revision="${MMIBKR_SELECTED_SOURCE_SHA}"\n')
+    if delta_bytes(root, "deploy/pi-bot/Dockerfile", 4096) != template.encode():
+        raise Held("DELTA_DOCKERFILE")
+    (context / "Dockerfile").write_text(template, encoding="utf-8")
+    before = {}
+    after = {}
+    for path, row in zip(DELTA_FILES, d["files"]):
+        if (type(row) is not dict or set(row) != {"path", "before", "after"}
+                or row["path"] != path or not SHA.fullmatch(str(row["before"]))
+                or not SHA.fullmatch(str(row["after"])) or row["before"] == row["after"]):
+            raise Held("DELTA_FILE_POLICY")
+        data = delta_bytes(root, path, 2 * 1024 * 1024)
+        if delta_gitblob(data) != row["after"]:
+            raise Held("DELTA_POSTIMAGE")
+        target = context / "payload" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(0o644)
+        before[path], after[path] = row["before"], row["after"]
+    return d, context, before, after
+
+class NoRegistryRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def delta_registry_manifest(pat, reference, absent_ok=False):
+    # Fetch only the fixed private package; no arbitrary host or redirect.
+    repo = REGISTRY.split("/", 1)[1]
+    opener = build_opener(NoRegistryRedirect())
+    try:
+        request = Request("https://ghcr.io/token?" + urlencode({
+            "service": "ghcr.io", "scope": "repository:" + repo + ":pull"}),
+            headers={"Authorization": "Basic " + base64.b64encode(
+                ("XoticHaze:" + pat).encode()).decode()})
+        with opener.open(request, timeout=30) as response:
+            token_obj = json.loads(response.read(65537))
+        token = token_obj.get("token")
+        if not isinstance(token, str) or not 0 < len(token) <= 16384:
+            raise Held("DELTA_REGISTRY_TOKEN")
+        request = Request("https://ghcr.io/v2/" + repo + "/manifests/" + reference,
+            headers={"Authorization": "Bearer " + token,
+                "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"})
+        with opener.open(request, timeout=30) as response:
+            raw = response.read(262145)
+            observed = response.headers.get("Docker-Content-Digest")
+    except HTTPError as exc:
+        if absent_ok and exc.code == 404 and "request" in locals() and "/manifests/" in request.full_url:
+            return None
+        raise Held("DELTA_REGISTRY_MANIFEST_HTTP") from None
+    except Held:
+        raise
+    except Exception:
+        raise Held("DELTA_REGISTRY_TRANSPORT") from None
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    if len(raw) > 262144 or observed != digest or (DIGEST.fullmatch(reference) and digest != reference):
+        raise Held("DELTA_REGISTRY_MANIFEST_IDENTITY")
+    obj = json.loads(raw)
+    layers = obj.get("layers")
+    if (obj.get("schemaVersion") != 2 or type(layers) is not list or not layers
+            or len(layers) > 64 or any(type(x) is not dict
+                or not DIGEST.fullmatch(str(x.get("digest")))
+                or type(x.get("size")) is not int or x["size"] <= 0 for x in layers)):
+        raise Held("DELTA_REGISTRY_MANIFEST_SHAPE")
+    return layers
+
+def delta_inspect(image, env):
+    rows = json.loads(fixed_run(["docker", "image", "inspect", image], env=env,
+                               stage="IMAGE_INSPECT_LOCAL"))
+    if type(rows) is not list or len(rows) != 1 or rows[0].get("Architecture") != "arm64" or rows[0].get("Os") != "linux":
+        raise Held("DELTA_IMAGE_PLATFORM")
+    return rows[0]
+
+DELTA_FILE_CHECK = r"""
+import hashlib,json,pathlib,sys
+for path, expected in json.loads(sys.argv[1]).items():
+    p=pathlib.Path('/app')/path
+    if not p.is_file() or p.is_symlink():sys.exit(1)
+    b=p.read_bytes()
+    if hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b,usedforsecurity=False).hexdigest()!=expected:sys.exit(1)
+print('DELTA_FILES=PASS')
+"""
+
+def delta_file_check(image, expected, env):
+    out = fixed_run(["docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--memory", "128m", "--pids-limit", "32", "--entrypoint", "python",
+        image, "-I", "-B", "-c", DELTA_FILE_CHECK, json.dumps(expected)],
+        env=env, timeout=45)
+    if out.strip() != "DELTA_FILES=PASS":
+        raise Held("DELTA_RUNTIME_FILE_IDENTITY")
+
+def delta_build(delta, scratch, pat, src, local_tag):
+    d, context, before, after = delta
+    existing_private_package(pat)
+    parent = d["parent_image"]
+    layers = delta_registry_manifest(pat, parent.split("@", 1)[1])
+    if delta_registry_manifest(pat, "pi-" + src[:12], absent_ok=True) is not None:
+        raise Held("DELTA_TARGET_TAG_ALREADY_EXISTS")
+    cfg = scratch / "docker-parent-auth"
+    cfg.mkdir(mode=0o700)
+    env = {"PATH": os.environ["PATH"], "HOME": str(scratch),
+           "DOCKER_CONFIG": str(cfg), "LANG": "C.UTF-8"}
+    try:
+        fixed_run(["docker", "login", "ghcr.io", "--username", "XoticHaze", "--password-stdin"],
+                  stdin=pat + "\n", env=env, timeout=40)
+        fixed_run(["docker", "pull", parent], env=env, timeout=600)
+        old = delta_inspect(parent, env)
+        config = old.get("Config") or {}
+        labels = config.get("Labels") or {}
+        if (parent not in (old.get("RepoDigests") or [])
+                or labels.get("org.opencontainers.image.revision") != d["parent_source_sha"]
+                or labels.get("commandcenter.role") != "pi-canonical-mmibkr-bot-only"
+                or config.get("Entrypoint") != ["python", "-m", "scripts.operator.ibkr_pi_canonical_bootstrap_v1"]):
+            raise Held("DELTA_PARENT_IDENTITY")
+        delta_file_check(parent, before, env)
+        fixed_run(["docker", "build", "--platform", "linux/arm64",
+            "--build-arg", "MMIBKR_SELECTED_SOURCE_SHA=" + src,
+            "--file", str(context / "Dockerfile"), "--tag", local_tag, str(context)],
+            env=env, timeout=300, stage="IMAGE_BUILD")
+        new = delta_inspect(local_tag, env)
+        inherited = old["RootFS"]["Layers"]
+        actual = new["RootFS"]["Layers"]
+        expected_config = dict(config)
+        expected_config["Labels"] = dict(labels, **{"org.opencontainers.image.revision": src})
+        if (actual[:-1] != inherited or len(actual) != len(inherited) + 1
+                or new.get("Config") != expected_config):
+            raise Held("DELTA_LOCAL_INHERITANCE")
+        delta_file_check(local_tag, after, env)
+        print("PI_GHCR_THIN_PARENT_AND_RUNTIME_BYTES=PASS", flush=True)
+        return layers
+    finally:
+        subprocess.run(["docker", "logout", "ghcr.io"], env=env,
+                       capture_output=True, timeout=25, check=False)
+
+
 def publish() -> int:
     if os.environ.get("GITHUB_EVENT_NAME") != "push":
         raise Held("TRIGGER_NOT_PUSH")
@@ -310,12 +489,17 @@ def publish() -> int:
 
         print("PI_GHCR_PRIVATE_SOURCE_ATTESTATION=PASS", flush=True)
         local_tag = "mmibkr-private-pi-opaque:" + run_id
-        fixed_run([
-            "docker", "build", "--platform", "linux/arm64",
-            "--build-arg", "MMIBKR_SELECTED_SOURCE_SHA=" + src,
-            "--file", str(root / "deploy/pi-bot/Dockerfile"),
-            "--tag", local_tag, str(root),
-        ], timeout=1600, stage="IMAGE_BUILD")
+        delta = delta_prepare(root, scratch, src)
+        parent_layers = None
+        if delta is None:
+            fixed_run([
+                "docker", "build", "--platform", "linux/arm64",
+                "--build-arg", "MMIBKR_SELECTED_SOURCE_SHA=" + src,
+                "--file", str(root / "deploy/pi-bot/Dockerfile"),
+                "--tag", local_tag, str(root),
+            ], timeout=1600, stage="IMAGE_BUILD")
+        else:
+            parent_layers = delta_build(delta, scratch, pat, src, local_tag)
         print("PI_GHCR_LOCAL_ARM64_BUILD=PASS", flush=True)
         observed = fixed_run(["docker", "image", "inspect", local_tag,
             "--format", '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'],stage="IMAGE_INSPECT_LOCAL")
@@ -377,6 +561,12 @@ def publish() -> int:
             if not digest_matches or not DIGEST.fullmatch(digest_matches[-1]):
                 raise Held("GHCR_DIGEST_MISSING")
             immutable = REGISTRY + "@" + digest_matches[-1]
+            if parent_layers is not None:
+                child_layers = delta_registry_manifest(pat, digest_matches[-1])
+                if (child_layers[:-1] != parent_layers or len(child_layers) != len(parent_layers) + 1
+                        or child_layers[-1]["size"] > 2 * 1024 * 1024):
+                    raise Held("DELTA_REGISTRY_LAYER_INHERITANCE")
+                print("PI_GHCR_THIN_COMPRESSED_LAYER_REUSE=PASS", flush=True)
             subprocess.run(["docker", "pull", immutable], env=env, text=True,
                            capture_output=True, timeout=600, check=True)
             actual = fixed_run(["docker", "image", "inspect", immutable,
