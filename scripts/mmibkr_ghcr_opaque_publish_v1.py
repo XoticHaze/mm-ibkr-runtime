@@ -277,10 +277,10 @@ def delta_prepare(root, scratch, src):
         return None
     d = json.loads(delta_bytes(root, DELTA_MANIFEST, 16384))
     if (type(d) is not dict or set(d) != {"schema", "parent_source_sha",
-            "w96_source_sha", "parent_image", "files", "parent_dockerfile"}
+            "w96_source_sha", "parent_image", "files", "parent_dockerfile", "smoke_git_blob"}
             or d["schema"] != "mmibkr.pi_bot_thin_delta.v1"
             or not all(SHA.fullmatch(str(d[k])) for k in
-                       ("parent_source_sha", "w96_source_sha", "parent_dockerfile"))
+                       ("parent_source_sha", "w96_source_sha", "parent_dockerfile", "smoke_git_blob"))
             or len({src, d["parent_source_sha"], d["w96_source_sha"]}) != 3
             or not isinstance(d["parent_image"], str)
             or not d["parent_image"].startswith(REGISTRY + "@")
@@ -310,7 +310,10 @@ def delta_prepare(root, scratch, src):
         target.write_bytes(data)
         target.chmod(0o644)
         before[path], after[path] = row["before"], row["after"]
-    return d, context, before, after
+    smoke = delta_bytes(root, "deploy/pi-bot/delta-smoke.py", 16384)
+    if delta_gitblob(smoke) != d["smoke_git_blob"]:
+        raise Held("DELTA_SMOKE_IDENTITY")
+    return d, context, before, after, smoke.decode("utf-8")
 
 class NoRegistryRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -382,8 +385,33 @@ def delta_file_check(image, expected, env):
     if out.strip() != "DELTA_FILES=PASS":
         raise Held("DELTA_RUNTIME_FILE_IDENTITY")
 
+def delta_overlay_smoke(parent, context, smoke, env):
+    # Existing isolated native job, but use the OLD immutable image before
+    # building anything. Mount only reviewed replacement files, no Pi data.
+    args = ["docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+        "--tmpfs", "/app/data:rw,nosuid,nodev,size=32m,mode=1777",
+        "--tmpfs", "/app/logs:rw,nosuid,nodev,size=16m,mode=1777",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "65534:65534", "--memory", "768m", "--pids-limit", "96",
+        "--cpus", "0.75", "--env", "HOME=/tmp", "--env", "MMIBKR_PI_BOT_OWNER_MODE=1"]
+    for key in ("ENABLE_LIVE_TRADING", "MM_ENABLE_LIVE_TRADING", "BACKTEST_MODE",
+                "MM_BACKTEST_MODE", "BOT_SELECTED_RUNTIME_LIVE_STOCK_CANARY_V1_ENABLED",
+                "BOT_SELECTED_RUNTIME_LIVE_OPERATOR_INGRESS_VERIFIED",
+                "BOT_SELECTED_RUNTIME_LIVE_PRIVATE_NETWORK_ATTESTED"):
+        args += ["--env", key + "=0"]
+    for path in DELTA_FILES:
+        args += ["--mount", "type=bind,src=" + str(context / "payload" / path)
+                 + ",dst=/app/" + path + ",readonly"]
+    output = fixed_run(args + ["--workdir", "/app", "--entrypoint", "python",
+                       parent, "-I", "-B", "-c", smoke], env=env, timeout=90,
+                       stage="NATIVE_RUNTIME_CANARY")
+    if "OLD_PARENT_W96_OVERLAY=PASS" not in output.splitlines():
+        raise Held("DELTA_OVERLAY_SMOKE")
+    print("PI_GHCR_OLD_PARENT_OVERLAY_SMOKE=PASS", flush=True)
+
 def delta_build(delta, scratch, pat, src, local_tag):
-    d, context, before, after = delta
+    d, context, before, after, smoke = delta
     existing_private_package(pat)
     parent = d["parent_image"]
     layers = delta_registry_manifest(pat, parent.split("@", 1)[1])
@@ -406,6 +434,7 @@ def delta_build(delta, scratch, pat, src, local_tag):
                 or config.get("Entrypoint") != ["python", "-m", "scripts.operator.ibkr_pi_canonical_bootstrap_v1"]):
             raise Held("DELTA_PARENT_IDENTITY")
         delta_file_check(parent, before, env)
+        delta_overlay_smoke(parent, context, smoke, env)
         fixed_run(["docker", "build", "--platform", "linux/arm64",
             "--build-arg", "MMIBKR_SELECTED_SOURCE_SHA=" + src,
             "--file", str(context / "Dockerfile"), "--tag", local_tag, str(context)],
