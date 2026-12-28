@@ -261,6 +261,60 @@ def native_runner_identity(root: Path):
 DELTA_FILES = ("main.py", "strategies/features/crw_pine.py",
                "strategies/python/crw_score_multi_mode.py", "strategy.py")
 DELTA_MANIFEST = "deploy/pi-bot/delta-manifest.json"
+DELTA_V2_FILES = frozenset((*DELTA_FILES, "runtime_selected_universe_14tu.py",
+                           "selected_runtime_builder_binding_14th31eb_impl.py"))
+DELTA_REVIEW = "deploy/pi-bot/delta-review.json"
+DELTA_V2_TOTAL = 2 * 1024 * 1024
+
+def delta_descriptor(d, root, src):
+    """Private approved descriptor: independently verified complete diff remains a review prerequisite."""
+    if type(d) is not dict:
+        raise Held("DELTA_DESCRIPTOR")
+    schema = d.get("schema")
+    common = {"schema", "parent_source_sha", "parent_image", "files",
+              "parent_dockerfile", "smoke_git_blob"}
+    if schema == "mmibkr.pi_bot_thin_delta.v1":
+        fields, reviewed = common | {"w96_source_sha"}, "w96_source_sha"
+    elif schema == "mmibkr.pi_bot_thin_delta.v2":
+        fields, reviewed = common | {"reviewed_runtime_source_sha", "review_git_blob"}, "reviewed_runtime_source_sha"
+    else:
+        raise Held("DELTA_DESCRIPTOR")
+    if (set(d) != fields
+            or not all(SHA.fullmatch(str(d[k])) for k in
+                       ("parent_source_sha", reviewed, "parent_dockerfile", "smoke_git_blob"))
+            or len({src, d["parent_source_sha"], d[reviewed]}) != 3
+            or not isinstance(d["parent_image"], str)
+            or not d["parent_image"].startswith(REGISTRY + "@")
+            or not DIGEST.fullmatch(d["parent_image"].split("@", 1)[1])
+            or type(d["files"]) is not list):
+        raise Held("DELTA_DESCRIPTOR")
+    if schema == "mmibkr.pi_bot_thin_delta.v1":
+        if len(d["files"]) != len(DELTA_FILES):
+            raise Held("DELTA_DESCRIPTOR")
+        return DELTA_FILES
+    if not 1 <= len(d["files"]) <= len(DELTA_V2_FILES):
+        raise Held("DELTA_FILE_POLICY")
+    paths = [row.get("path") for row in d["files"] if type(row) is dict]
+    if (len(paths) != len(d["files"])
+            or any(type(path) is not str or path not in DELTA_V2_FILES for path in paths)
+            or paths != sorted(set(paths))):
+        raise Held("DELTA_FILE_POLICY")
+    review_raw = delta_bytes(root, DELTA_REVIEW, 16384)
+    if not SHA.fullmatch(str(d["review_git_blob"])) or delta_gitblob(review_raw) != d["review_git_blob"]:
+        raise Held("DELTA_REVIEW_IDENTITY")
+    review = json.loads(review_raw)
+    if (type(review) is not dict or set(review) != {"schema", "parent_source_sha",
+            "reviewed_runtime_source_sha", "parent_tree_sha", "reviewed_tree_sha", "files"}
+            or review["schema"] != "mmibkr.pi_bot_thin_delta_review.v1"
+            or review["parent_source_sha"] != d["parent_source_sha"]
+            or review["reviewed_runtime_source_sha"] != d[reviewed]
+            or review["files"] != d["files"]
+            or not all(SHA.fullmatch(str(review[k])) for k in ("parent_tree_sha", "reviewed_tree_sha"))
+            or review["parent_tree_sha"] == review["reviewed_tree_sha"]):
+        raise Held("DELTA_REVIEW_IDENTITY")
+    # This verifies the exact review bytes selected by the approved source, not
+    # independently the parent's private tree; that is the release review's job.
+    return tuple(paths)
 
 def delta_bytes(root, path, limit):
     p = root / path
@@ -282,17 +336,7 @@ def delta_prepare(root, scratch, src):
     if not p.exists() and not p.is_symlink():
         return None
     d = json.loads(delta_bytes(root, DELTA_MANIFEST, 16384))
-    if (type(d) is not dict or set(d) != {"schema", "parent_source_sha",
-            "w96_source_sha", "parent_image", "files", "parent_dockerfile", "smoke_git_blob"}
-            or d["schema"] != "mmibkr.pi_bot_thin_delta.v1"
-            or not all(SHA.fullmatch(str(d[k])) for k in
-                       ("parent_source_sha", "w96_source_sha", "parent_dockerfile", "smoke_git_blob"))
-            or len({src, d["parent_source_sha"], d["w96_source_sha"]}) != 3
-            or not isinstance(d["parent_image"], str)
-            or not d["parent_image"].startswith(REGISTRY + "@")
-            or not DIGEST.fullmatch(d["parent_image"].split("@", 1)[1])
-            or type(d["files"]) is not list or len(d["files"]) != len(DELTA_FILES)):
-        raise Held("DELTA_DESCRIPTOR")
+    paths = delta_descriptor(d, root, src)
     context = scratch / "delta-context"
     context.mkdir(mode=0o700)
     template = ("FROM " + d["parent_image"] + "\nCOPY payload/ /app/\n"
@@ -303,12 +347,16 @@ def delta_prepare(root, scratch, src):
     (context / "Dockerfile").write_text(template, encoding="utf-8")
     before = {}
     after = {}
-    for path, row in zip(DELTA_FILES, d["files"]):
+    total = 0
+    for path, row in zip(paths, d["files"]):
         if (type(row) is not dict or set(row) != {"path", "before", "after"}
                 or row["path"] != path or not SHA.fullmatch(str(row["before"]))
                 or not SHA.fullmatch(str(row["after"])) or row["before"] == row["after"]):
             raise Held("DELTA_FILE_POLICY")
         data = delta_bytes(root, path, 2 * 1024 * 1024)
+        total += len(data)
+        if d["schema"] == "mmibkr.pi_bot_thin_delta.v2" and total > DELTA_V2_TOTAL:
+            raise Held("DELTA_SOURCE_BOUND")
         if delta_gitblob(data) != row["after"]:
             raise Held("DELTA_POSTIMAGE")
         target = context / "payload" / path
@@ -391,7 +439,7 @@ def delta_file_check(image, expected, env):
     if out.strip() != "DELTA_FILES=PASS":
         raise Held("DELTA_RUNTIME_FILE_IDENTITY")
 
-def delta_overlay_smoke(parent, context, smoke, env):
+def delta_overlay_smoke(parent, context, smoke, env, *, paths=DELTA_FILES, v2=False):
     # Existing isolated native job, but use the OLD immutable image before
     # building anything. Mount only reviewed replacement files, no Pi data.
     # Preserve the verified parent's configured user. Its private application
@@ -408,7 +456,7 @@ def delta_overlay_smoke(parent, context, smoke, env):
                 "BOT_SELECTED_RUNTIME_LIVE_OPERATOR_INGRESS_VERIFIED",
                 "BOT_SELECTED_RUNTIME_LIVE_PRIVATE_NETWORK_ATTESTED"):
         args += ["--env", key + "=0"]
-    for path in DELTA_FILES:
+    for path in paths:
         args += ["--mount", "type=bind,src=" + str(context / "payload" / path)
                  + ",dst=/app/" + path + ",readonly"]
     # Only fixed exception classes leave the private process. Never reveal
@@ -424,7 +472,8 @@ def delta_overlay_smoke(parent, context, smoke, env):
     output = fixed_run(args + ["--workdir", "/app", "--entrypoint", "python",
                        parent, "-I", "-B", "-c", wrapped], env=env, timeout=90,
                        stage="DELTA_OVERLAY_SMOKE")
-    if "OLD_PARENT_W96_OVERLAY=PASS" not in output.splitlines():
+    marker = "OLD_PARENT_THIN_DELTA_OVERLAY=PASS" if v2 else "OLD_PARENT_W96_OVERLAY=PASS"
+    if (output.strip() != marker if v2 else marker not in output.splitlines()):
         raise Held("DELTA_OVERLAY_SMOKE")
     print("PI_GHCR_OLD_PARENT_OVERLAY_SMOKE=PASS", flush=True)
 
@@ -453,7 +502,8 @@ def delta_build(delta, scratch, pat, src, local_tag):
                 or config.get("Entrypoint") != ["python", "-m", "scripts.operator.ibkr_pi_canonical_bootstrap_v1"]):
             raise Held("DELTA_PARENT_IDENTITY")
         delta_file_check(parent, before, env)
-        delta_overlay_smoke(parent, context, smoke, env)
+        delta_overlay_smoke(parent, context, smoke, env, paths=tuple(before),
+                            v2=d["schema"] == "mmibkr.pi_bot_thin_delta.v2")
         fixed_run(["docker", "build", "--platform", "linux/arm64",
             "--build-arg", "MMIBKR_SELECTED_SOURCE_SHA=" + src,
             "--file", str(context / "Dockerfile"), "--tag", local_tag, str(context)],
