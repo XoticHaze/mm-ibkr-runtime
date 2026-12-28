@@ -261,8 +261,21 @@ def native_runner_identity(root: Path):
 DELTA_FILES = ("main.py", "strategies/features/crw_pine.py",
                "strategies/python/crw_score_multi_mode.py", "strategy.py")
 DELTA_MANIFEST = "deploy/pi-bot/delta-manifest.json"
-DELTA_V2_FILES = frozenset((*DELTA_FILES, "runtime_selected_universe_14tu.py",
-                           "selected_runtime_builder_binding_14th31eb_impl.py"))
+DELTA_V2_BASE_FILES = frozenset((*DELTA_FILES, "runtime_selected_universe_14tu.py",
+                                "selected_runtime_builder_binding_14th31eb_impl.py"))
+# The reviewed convergence source has precisely these six changed inherited
+# Python files. Keep the earlier v2 subsets valid; additional paths are
+# admitted only together as this finite cohort, never arbitrary path input.
+DELTA_V2_CONVERGENCE_FILES = frozenset((
+    "autotuner_campaign_planner.py",
+    "autotuner_campaign_runner.py",
+    "autotuner_parameter_consumption.py",
+    "main.py",
+    "scripts/research/mnq_dca_path_outcomes.py",
+    "timeframe_adapters.py",
+))
+DELTA_V2_FILES = DELTA_V2_BASE_FILES | DELTA_V2_CONVERGENCE_FILES
+DELTA_V2_MAX_FILES = 6
 DELTA_REVIEW = "deploy/pi-bot/delta-review.json"
 DELTA_V2_TOTAL = 2 * 1024 * 1024
 
@@ -292,12 +305,14 @@ def delta_descriptor(d, root, src):
         if len(d["files"]) != len(DELTA_FILES):
             raise Held("DELTA_DESCRIPTOR")
         return DELTA_FILES
-    if not 1 <= len(d["files"]) <= len(DELTA_V2_FILES):
+    if not 1 <= len(d["files"]) <= DELTA_V2_MAX_FILES:
         raise Held("DELTA_FILE_POLICY")
     paths = [row.get("path") for row in d["files"] if type(row) is dict]
     if (len(paths) != len(d["files"])
             or any(type(path) is not str or path not in DELTA_V2_FILES for path in paths)
-            or paths != sorted(set(paths))):
+            or paths != sorted(set(paths))
+            or (not set(paths) <= DELTA_V2_BASE_FILES
+                and set(paths) != DELTA_V2_CONVERGENCE_FILES)):
         raise Held("DELTA_FILE_POLICY")
     review_raw = delta_bytes(root, DELTA_REVIEW, 16384)
     if not SHA.fullmatch(str(d["review_git_blob"])) or delta_gitblob(review_raw) != d["review_git_blob"]:
