@@ -78,6 +78,8 @@ def _fixed_command_failure(stage, stdout, stderr, returncode):
             return "DELTA_OVERLAY_SMOKE_MODULE_NOT_FOUND"
         if returncode == 74 and "DELTA_OVERLAY_IMPORT_ERROR" in str(stderr or ""):
             return "DELTA_OVERLAY_SMOKE_IMPORT_ERROR"
+        if returncode == 75 and "DELTA_OVERLAY_MARKER_COUNT_HELD" in str(stderr or ""):
+            return "DELTA_OVERLAY_SMOKE_MARKER_COUNT_HELD"
         return "DELTA_OVERLAY_SMOKE_COMMAND_HELD"
     if stage == "IMAGE_BUILD":
         detail = (str(stdout or "") + "\n" + str(stderr or "")).lower()
@@ -485,10 +487,23 @@ def delta_overlay_smoke(parent, context, smoke, env, *, paths=DELTA_FILES, v2=Fa
                "except ImportError:\n"
                "    print('DELTA_OVERLAY_IMPORT_ERROR', file=sys.stderr)\n"
                "    raise SystemExit(74)\n")
+    marker = "OLD_PARENT_THIN_DELTA_OVERLAY=PASS" if v2 else "OLD_PARENT_W96_OVERLAY=PASS"
+    if v2:
+        # Application logging (including the synthetic hanging-root warning)
+        # is private and may use stdout. Keep the outer exact marker contract:
+        # capture it inside the isolated process and emit only one genuine
+        # complete reviewed-smoke marker after successful execution.
+        wrapped = ("import contextlib,io,sys\n"
+                   "_private_stdout=io.StringIO()\n"
+                   "with contextlib.redirect_stdout(_private_stdout):\n"
+                   "    exec(compile(" + repr(wrapped) + ", '<private-marker-wrapper>', 'exec'))\n"
+                   "if _private_stdout.getvalue().splitlines().count(" + repr(marker) + ") != 1:\n"
+                   "    print('DELTA_OVERLAY_MARKER_COUNT_HELD', file=sys.stderr)\n"
+                   "    raise SystemExit(75)\n"
+                   "print(" + repr(marker) + ")\n")
     output = fixed_run(args + ["--workdir", "/app", "--entrypoint", "python",
                        parent, "-I", "-B", "-c", wrapped], env=env, timeout=90,
                        stage="DELTA_OVERLAY_SMOKE")
-    marker = "OLD_PARENT_THIN_DELTA_OVERLAY=PASS" if v2 else "OLD_PARENT_W96_OVERLAY=PASS"
     if (output.strip() != marker if v2 else marker not in output.splitlines()):
         raise Held("DELTA_OVERLAY_SMOKE")
     print("PI_GHCR_OLD_PARENT_OVERLAY_SMOKE=PASS", flush=True)
