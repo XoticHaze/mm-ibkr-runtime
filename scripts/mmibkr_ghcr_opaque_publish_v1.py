@@ -277,7 +277,15 @@ DELTA_V2_CONVERGENCE_FILES = frozenset((
     "timeframe_adapters.py",
 ))
 DELTA_V2_COLLECTOR_FILES = DELTA_V2_CONVERGENCE_FILES | {"futures_manager.py"}
-DELTA_V2_FILES = DELTA_V2_BASE_FILES | DELTA_V2_COLLECTOR_FILES
+# Exact finite cohort for selected futures data acquisition and calendar/W96
+# continuity. No additional paths or file-count/layer bounds are relaxed.
+DELTA_V2_MNQ_MINUTE_RECOVERY_FILES = frozenset((
+    "futures_contract_registry.py",
+    "futures_manager.py",
+    "main.py",
+    "timeframe_adapters.py",
+))
+DELTA_V2_FILES = DELTA_V2_BASE_FILES | DELTA_V2_COLLECTOR_FILES | DELTA_V2_MNQ_MINUTE_RECOVERY_FILES
 DELTA_V2_MAX_FILES = 7
 DELTA_REVIEW = "deploy/pi-bot/delta-review.json"
 DELTA_V2_TOTAL = 2 * 1024 * 1024
@@ -315,7 +323,8 @@ def delta_descriptor(d, root, src):
             or any(type(path) is not str or path not in DELTA_V2_FILES for path in paths)
             or paths != sorted(set(paths))
             or (not set(paths) <= DELTA_V2_BASE_FILES
-                and set(paths) not in (DELTA_V2_CONVERGENCE_FILES, DELTA_V2_COLLECTOR_FILES))):
+                and set(paths) not in (DELTA_V2_CONVERGENCE_FILES, DELTA_V2_COLLECTOR_FILES,
+                                      DELTA_V2_MNQ_MINUTE_RECOVERY_FILES))):
         raise Held("DELTA_FILE_POLICY")
     review_raw = delta_bytes(root, DELTA_REVIEW, 16384)
     if not SHA.fullmatch(str(d["review_git_blob"])) or delta_gitblob(review_raw) != d["review_git_blob"]:
