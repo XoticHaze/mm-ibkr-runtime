@@ -330,6 +330,11 @@ def delta_descriptor(d, root, src):
             or any(type(path) is not str or path not in DELTA_V2_FILES for path in paths)
             or paths != sorted(set(paths))
             or (not set(paths) <= DELTA_V2_BASE_FILES
+                # A single inherited Python file from the previously admitted
+                # MNQ recovery cohort may need a standalone correction. The
+                # exact private review, parent preimage and overlay smoke still
+                # apply. Do not permit arbitrary mixed cohorts or new paths.
+                and not (len(paths) == 1 and set(paths) <= DELTA_V2_MNQ_MINUTE_RECOVERY_FILES)
                 and set(paths) not in (DELTA_V2_CONVERGENCE_FILES, DELTA_V2_COLLECTOR_FILES,
                                       DELTA_V2_MNQ_MINUTE_RECOVERY_FILES, DELTA_V2_SELECTED_BAR_STREAM_FILES, DELTA_V2_BAR_PROGRESS_FILES))):
         raise Held("DELTA_FILE_POLICY")

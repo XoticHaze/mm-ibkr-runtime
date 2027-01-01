@@ -175,6 +175,35 @@ class OpaquePublisherSourceTests(unittest.TestCase):
         self.assertIn('"--cap-drop", "ALL"',source)
         self.assertIn('",dst=/app,readonly"',source)
 
+    def test_exact_single_mnq_recovery_member_without_mixed_cohorts(self):
+        # Existing reviewed MNQ cohort supports one inherited Python-file
+        # correction; exact review identity still mandatory.
+        def descriptor(paths):
+            rows=[{"path":path,"before":"b"*40,"after":"c"*40} for path in paths]
+            review={"schema":"mmibkr.pi_bot_thin_delta_review.v1",
+                    "parent_source_sha":"d"*40,"reviewed_runtime_source_sha":"e"*40,
+                    "parent_tree_sha":"f"*40,"reviewed_tree_sha":"1"*40,"files":rows}
+            raw=json.dumps(review).encode()
+            node={"schema":"mmibkr.pi_bot_thin_delta.v2",
+                  "parent_source_sha":"d"*40,"reviewed_runtime_source_sha":"e"*40,"files":rows,
+                  "parent_image":app.REGISTRY+"@sha256:"+"2"*64,
+                  "parent_dockerfile":"3"*40,"smoke_git_blob":"4"*40,
+                  "review_git_blob":app.delta_gitblob(raw)}
+            return node,raw
+        node,raw=descriptor(["futures_manager.py"])
+        with patch.object(app,"delta_bytes",return_value=raw):
+            self.assertEqual(app.delta_descriptor(node,Path("."),"5"*40),("futures_manager.py",))
+        with patch.object(app,"delta_bytes",return_value=b"{}"):
+            with self.assertRaises(app.Held) as cm:
+                app.delta_descriptor(node,Path("."),"5"*40)
+            self.assertEqual(cm.exception.stage,"DELTA_REVIEW_IDENTITY")
+        for paths in (["futures_manager.py","runtime_selected_universe_14tu.py"],["unapproved.py"]):
+            node,raw=descriptor(paths)
+            with patch.object(app,"delta_bytes",return_value=raw):
+                with self.assertRaises(app.Held) as cm:
+                    app.delta_descriptor(node,Path("."),"5"*40)
+                self.assertEqual(cm.exception.stage,"DELTA_FILE_POLICY")
+
 
 if __name__ == "__main__":
     unittest.main()
