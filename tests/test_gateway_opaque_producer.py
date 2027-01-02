@@ -78,4 +78,31 @@ class Producer(unittest.TestCase):
     def test_registry_readback_mismatch_not_success(self):
         with tempfile.TemporaryDirectory() as td, patch.object(p,"verify_publisher_identity"),patch.object(p,"verify_package"),patch.object(p,"build_verified",return_value=(pathlib.Path("/not-an-image"),"sha256:"+"f"*64)),patch.object(p,"run",return_value=b"other"):
             with self.assertRaises(p.GatewayHeld):p.publish_gateway_overlay(pathlib.Path("/unused"),pathlib.Path(td),C,"fixture-pat")
+
+    def test_agent_profile_exact_same_private_parent(self):
+        a={k:v for k,v in C.items() if k not in ("controller_git_blob","controller_sha256")}
+        a.update(profile=p.AGENT_PROFILE,parent_image=C["target_registry"]+"@sha256:"+"f"*64,jar_git_blob="1"*40,jar_sha256="2"*64)
+        self.assertEqual(p.validate_candidate(a),a)
+        for bad in (dict(a,parent_image=C["parent_image"]),dict(a,parent_image="ghcr.io/xotichaze/other@sha256:"+"f"*64),dict(a,jar_sha256="bad"),dict(a,controller_git_blob="3"*40),dict(a,broker_authorized=True)):
+            with self.assertRaises(p.GatewayHeld):p.validate_candidate(bad)
+    def test_agent_same_private_credential_and_direct_readback(self):
+        a={k:v for k,v in C.items() if k not in ("controller_git_blob","controller_sha256")}
+        a.update(profile=p.AGENT_PROFILE,parent_image=C["target_registry"]+"@sha256:"+"f"*64,jar_git_blob="1"*40,jar_sha256="2"*64)
+        manifest=b'{"fixture":"manifest"}';digest=p.hashed(manifest);events=[]
+        def verify(*args):events.append("visibility")
+        def build(root,scratch,candidate,auth):
+            events.append("exact-agent-build");self.assertEqual(candidate,a)
+            self.assertEqual(auth.name,"gateway-auth.json")
+            return pathlib.Path("/fixture-not-image"),digest
+        def run(argv,scratch,stage,**kwargs):
+            events.append(stage)
+            if stage=="GATEWAY_DIRECT_MANIFEST_READBACK":return manifest
+            if stage=="GATEWAY_REGISTRY_AUTH":self.assertEqual(kwargs["stdin"],b"fixture-pat\n")
+            return b""
+        with patch.object(p,"verify_publisher_identity"),patch.object(p,"verify_package",side_effect=verify),patch.object(p,"build_agent_verified",side_effect=build),patch.object(p,"build_verified") as old,patch.object(p,"run",side_effect=run):
+            r=p.publish_gateway_overlay(pathlib.Path("/unused"),pathlib.Path("/unused"),a,"fixture-pat")
+            old.assert_not_called()
+        self.assertEqual(events,["visibility","GATEWAY_REGISTRY_AUTH","exact-agent-build","visibility","GATEWAY_REGISTRY_PUSH_HELD","GATEWAY_DIRECT_MANIFEST_READBACK","visibility"])
+        self.assertEqual(r["immutable_image"],a["target_registry"]+"@"+digest)
+        self.assertFalse(r["runtime_authority"])
 if __name__=="__main__":unittest.main()

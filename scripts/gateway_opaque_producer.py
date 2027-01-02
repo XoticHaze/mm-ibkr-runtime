@@ -18,9 +18,13 @@ DIGEST=re.compile(r"sha256:[a-f0-9]{64}\Z")
 HEX40=re.compile(r"[a-f0-9]{40}\Z")
 HEX64=re.compile(r"[a-f0-9]{64}\Z")
 PROFILE="gateway_controller_overlay"
+AGENT_PROFILE="gateway_agent_jar_overlay"
+AGENT_TOOLS="deploy/split-gateway/review/role-census-jar-overlay"
 TOOLS="deploy/split-gateway/review/passive-timeout-window"
 KEYS={"schema","role","profile","source_sha","target_registry","package_id","parent_image",
       "controller_git_blob","controller_sha256","context_sha256","campaign_id","publication_only","broker_authorized"}
+
+AGENT_KEYS=(KEYS-{"controller_git_blob","controller_sha256"})|{"jar_git_blob","jar_sha256"}
 
 class GatewayHeld(Exception):pass
 
@@ -32,17 +36,22 @@ def gitblob(b):return hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b,usedfor
 def match(rx,x):return type(x) is str and rx.fullmatch(x) is not None
 def canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
 def validate_candidate(obj):
-    need(type(obj) is dict and set(obj)==KEYS and
+    profile=obj.get("profile") if type(obj) is dict else None
+    agent=profile==AGENT_PROFILE
+    need(type(obj) is dict and set(obj)==(AGENT_KEYS if agent else KEYS) and
          obj["schema"]=="mmibkr.pi_ghcr_opaque_candidate.v2" and
-         obj["role"]=="GATEWAY" and obj["profile"]==PROFILE and
+         obj["role"]=="GATEWAY" and profile in (PROFILE,AGENT_PROFILE) and
          obj["publication_only"] is True and obj["broker_authorized"] is False,
          "GATEWAY_CANDIDATE_SHAPE")
     repo=obj["target_registry"];parent=obj["parent_image"]
     need(match(PACKAGE,repo) and repo!=BOT_PACKAGE and type(obj["package_id"]) is int and obj["package_id"]>0,
          "GATEWAY_PACKAGE_ROLE")
-    need(type(parent) is str and parent.startswith(UPSTREAM_REPO+"@") and
+    prefix=repo if agent else UPSTREAM_REPO
+    blob_key="jar_git_blob" if agent else "controller_git_blob"
+    sha_key="jar_sha256" if agent else "controller_sha256"
+    need(type(parent) is str and parent.startswith(prefix+"@") and
          match(DIGEST,parent.split("@",1)[1]) and match(HEX40,obj["source_sha"]) and
-         match(HEX40,obj["controller_git_blob"]) and match(HEX64,obj["controller_sha256"]) and
+         match(HEX40,obj[blob_key]) and match(HEX64,obj[sha_key]) and
          match(HEX64,obj["context_sha256"]) and
          type(obj["campaign_id"]) is str and re.fullmatch(r"[A-Za-z0-9_.:-]{8,100}",obj["campaign_id"]),
          "GATEWAY_CANDIDATE_IDENTITY")
@@ -140,6 +149,33 @@ def prepare_context(root,scratch,candidate):
          scratch,"GATEWAY_CONTEXT_TEST",extra={"MMIBKR_EXACT_CONTROLLER":str(controller)})
     return controller
 
+def fixed_agent_tool(root,name):
+    p=root/AGENT_TOOLS/name
+    need(p.resolve().is_relative_to(root.resolve()) and p.is_file() and not p.is_symlink(),"GATEWAY_PRIVATE_TOOL_MISSING")
+    return p
+def prepare_agent_context(root,scratch,candidate):
+    manifest=strict_bytes(fixed_agent_tool(root,"context.json"),65536)
+    need(sha(manifest)==candidate["context_sha256"],"GATEWAY_CONTEXT_IDENTITY")
+    try:doc=json.loads(manifest)
+    except (TypeError,ValueError):raise GatewayHeld("GATEWAY_CONTEXT_IDENTITY") from None
+    names={"gateway-input-agent.jar","gateway-input-agent-layer.tar.gz","release-smoke.log",
+           "assemble_gateway_agent_jar_oci_overlay.py","test_gateway_agent_jar_oci_overlay.py","REVIEW.json"}
+    need(type(doc) is dict and set(doc)=={"schema","files"} and doc["schema"]=="mmibkr.gateway_agent_jar_overlay_context.v1"
+         and type(doc["files"]) is list and len(doc["files"])==len(names),"GATEWAY_CONTEXT_IDENTITY")
+    seen=set()
+    for row in doc["files"]:
+        need(type(row) is dict and set(row)=={"name","git_blob"} and row["name"] in names and row["name"] not in seen and match(HEX40,row["git_blob"]),"GATEWAY_CONTEXT_IDENTITY")
+        b=strict_bytes(fixed_agent_tool(root,row["name"]),1048576)
+        need(gitblob(b)==row["git_blob"],"GATEWAY_CONTEXT_IDENTITY");seen.add(row["name"])
+    jar=fixed_agent_tool(root,"gateway-input-agent.jar")
+    b=strict_bytes(jar,1048576)
+    need(sha(b)==candidate["jar_sha256"] and gitblob(b)==candidate["jar_git_blob"],"GATEWAY_AGENT_JAR_IDENTITY")
+    # Actual release JAR/runtime smoke is owner-pinned through the exact
+    # private context and reverified by the private layer tests.
+    run([sys.executable,"-B",str(fixed_agent_tool(root,"test_gateway_agent_jar_oci_overlay.py"))],
+        scratch,"GATEWAY_AGENT_JAR_TEST")
+    return jar,fixed_agent_tool(root,"gateway-input-agent-layer.tar.gz")
+
 def exact_raw(raw,expected):
     if hashed(raw)==expected:return raw
     # Some CLI transports append a single record terminator; permit only
@@ -181,6 +217,42 @@ def materialize_parent(scratch,candidate):
     (base/"index.json").write_bytes(canonical({"schemaVersion":2,"manifests":[
         {"mediaType":index["mediaType"],"digest":pin,"size":len(raw)}]}))
     return base
+def materialize_agent_parent(scratch,candidate,auth):
+    parent=candidate["parent_image"];pin=parent.split("@",1)[1]
+    run(["skopeo","--version"],scratch,"GATEWAY_SKOPEO_UNAVAILABLE")
+    raw=exact_raw(run(["skopeo","inspect","--raw","--authfile",str(auth),"docker://"+parent],scratch,"GATEWAY_PRIVATE_BASE_MANIFEST_READ"),pin)
+    try:manifest=json.loads(raw)
+    except Exception:raise GatewayHeld("GATEWAY_PRIVATE_BASE_MANIFEST") from None
+    need(type(manifest) is dict and manifest.get("schemaVersion")==2 and manifest.get("mediaType") in ("application/vnd.oci.image.manifest.v1+json","application/vnd.docker.distribution.manifest.v2+json") and type(manifest.get("layers")) is list,"GATEWAY_PRIVATE_BASE_MANIFEST")
+    directory=scratch/"parent-dir";directory.mkdir(mode=0o700)
+    run(["skopeo","copy","--preserve-digests","--src-authfile",str(auth),"docker://"+parent,"dir:"+str(directory)],scratch,"GATEWAY_PRIVATE_BASE_LAYER_COPY",timeout=900)
+    retained=exact_raw(strict_bytes(directory/"manifest.json",262144),pin)
+    need(retained==raw,"GATEWAY_MANIFEST_BYTE_IDENTITY")
+    base=scratch/"base-oci";bucket=base/"blobs"/"sha256";bucket.mkdir(parents=True,mode=0o700)
+    (bucket/pin[7:]).write_bytes(raw)
+    for descriptor in [manifest["config"],*manifest["layers"]]:link_verified_blob(directory,bucket,descriptor)
+    (base/"oci-layout").write_bytes(canonical({"imageLayoutVersion":"1.0.0"}))
+    (base/"index.json").write_bytes(canonical({"schemaVersion":2,"manifests":[
+        {"mediaType":manifest["mediaType"],"digest":pin,"size":len(raw),"platform":{"os":"linux","architecture":"arm64"}}]}))
+    return base
+def build_agent_verified(root,scratch,candidate,auth):
+    jar,layer=prepare_agent_context(root,scratch,candidate)
+    base=materialize_agent_parent(scratch,candidate,auth)
+    out=scratch/"candidate-oci";out.mkdir(mode=0o700)
+    answer=run([sys.executable,"-I","-B",str(fixed_agent_tool(root,"assemble_gateway_agent_jar_oci_overlay.py")),
+        "--base-oci",str(base),"--exact-jar",str(jar),"--exact-layer",str(layer),"--private-output",str(out)],
+        scratch,"GATEWAY_AGENT_EXACT_OCI_ASSEMBLY",timeout=900)
+    try:proof=json.loads(answer)
+    except Exception:raise GatewayHeld("GATEWAY_AGENT_OCI_RECEIPT") from None
+    need(proof.get("status")=="EXACT_GATEWAY_AGENT_JAR_OVERLAY_BUILT_OFFLINE_NOT_ADMITTED"
+         and match(DIGEST,proof.get("image_manifest_digest"))
+         and proof.get("jar_git_blob")==candidate["jar_git_blob"] and proof.get("jar_sha256")==candidate["jar_sha256"]
+         and proof.get("parent_image_manifest")==candidate["parent_image"].split("@",1)[1]
+         and proof.get("unchanged_image_runtime_configuration") is True
+         and proof.get("runtime_authority") is False and proof.get("registry_write") is False,
+         "GATEWAY_AGENT_OCI_RECEIPT")
+    return out,proof["image_manifest_digest"]
+
 def build_verified(root,scratch,candidate):
     controller=prepare_context(root,scratch,candidate)
     base=materialize_parent(scratch,candidate)
@@ -204,14 +276,22 @@ def publish_gateway_overlay(root,scratch,candidate,pat):
     validate_candidate(candidate)
     verify_publisher_identity(pat)
     verify_package(pat,candidate) # Check fixed owner-enrolled private package before build.
-    layout,manifest=build_verified(root,scratch,candidate)
-    verify_package(pat,candidate) # Recheck immediately before the only mutation.
+    agent=candidate["profile"]==AGENT_PROFILE
     short=sha(candidate["campaign_id"].encode())[:16]
     target=candidate["target_registry"]+":gateway-"+short
     auth=scratch/"gateway-auth.json"
-    try:
+    def login():
         run(["skopeo","login","--authfile",str(auth),"--username","XoticHaze","--password-stdin","ghcr.io"],
             scratch,"GATEWAY_REGISTRY_AUTH",stdin=(pat+"\n").encode())
+    try:
+        if agent:
+            # Same existing private package credential: read pinned private
+            # incumbent, then publish one independently verified child.
+            login();layout,manifest=build_agent_verified(root,scratch,candidate,auth)
+        else:
+            layout,manifest=build_verified(root,scratch,candidate)
+        verify_package(pat,candidate) # Recheck immediately before the only mutation.
+        if not agent:login()
         run(["skopeo","copy","--preserve-digests","--dest-authfile",str(auth),
              "oci:"+str(layout),"docker://"+target],scratch,"GATEWAY_REGISTRY_PUSH_HELD",timeout=1200)
         remote=run(["skopeo","inspect","--raw","--authfile",str(auth),
@@ -220,7 +300,5 @@ def publish_gateway_overlay(root,scratch,candidate,pat):
         verify_package(pat,candidate)
     finally:
         if auth.exists():auth.unlink()
-    # No private identity is written to public log or public receipt.
-    # Exact immutable image is addressable by the known private campaign tag.
     return {"status":"PRIVATE_GATEWAY_EXACT_MANIFEST_VERIFIED","immutable_image":candidate["target_registry"]+"@"+manifest,
             "private_campaign_tag":target,"broker_mutation":False,"runtime_authority":False}
